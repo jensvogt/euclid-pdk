@@ -3,10 +3,11 @@
 Python client library for the [euclid](https://github.com/jensvogt/euclid) server.
 
 It covers the three things everything else needs - the connection, request signing, and EAM,
-euclid's access management module - and the twelve modules an application spends its time in: ESM
+euclid's access management module - and the thirteen modules an application spends its time in: ESM
 (storage), EQS (queues), ENS (topics), EES (events), EKM (keys), ESS (secrets), EKV (key-value
 tables), EAG (the API gateway), EAP (the applications behind it), ETS (FTP and SFTP onto a bucket),
-EMO (monitoring) and EAD (the audit trail). Every command `euclid-cli` has is wrapped here. EMM and
+EMO (monitoring), EAD (the audit trail) and EDS (the domain name service). Every command
+`euclid-cli` has is wrapped here. EMM and
 EMD are deliberately not: no role can name their actions - EMM reaches every module's live process
 pool, EMD is the document store itself - so both are reached by an installation administrator
 rather than by an application.
@@ -1189,6 +1190,74 @@ false means "at least this many", which is all a pager needs in order to know th
 trip, because a purge with no window would remove the whole trail. Unlike the reads it is *not*
 confined to one account — the server prunes by age across the installation — and the purge is itself
 recorded, its entry landing in the trail it just pruned.
+
+## What EDS covers
+
+`session.eds()` returns the domain name client.
+
+| Method | Action |
+| --- | --- |
+| `create_zone`, `get_zone`, `list_zones`, `delete_zone` | the domains EDS answers for |
+| `put_record`, `delete_record`, `list_records` | the records in them |
+| `get_answer` | what the name server would say, without a DNS client |
+| `metrics` | EDS's own metrics |
+| `call(action, payload)` | anything the server gained that this SDK has not wrapped yet |
+
+**EDS is two servers in one process, and only one of them is this client.** The Unix socket every
+module has is what `session.eds()` talks to: zones and records are managed with the usual
+credentials and grants. The other is a DNS server on a UDP and a TCP port, which answers *anybody*
+who asks — DNS carries no credentials — from these zones, from the names euclid gives what it runs,
+and by forwarding everything else upstream for the networks allowed to recurse.
+
+That split decides two things worth knowing up front. A grant can stop somebody *changing* a zone
+and cannot stop anybody *resolving* a name in it. And `get_answer` is deliberately not
+resource-checked: it gives exactly what the DNS port gives, and the DNS port gives it to everyone.
+
+```python
+from euclid.dto.eds import A, CNAME, MX
+from euclid.modules.eds import ZONE_APEX
+
+eds.create_zone("example.com", description="the public zone")
+
+eds.put_record("example.com", "www", A, ["10.0.0.1", "10.0.0.2"])
+eds.put_record("example.com", ZONE_APEX, MX, ["10 mail.example.com"])
+eds.put_record("example.com", "shop", CNAME, ["www.example.com"])
+
+answer = eds.get_answer("www.example.com")
+answer.is_answered, [r.value for r in answer.answers]
+```
+
+**`put_record` replaces rather than adds.** A record *set* — every value at one name for one type —
+is what DNS actually stores, so three A records at one name are one call with three values, and a
+later call with one value leaves one, not four. `delete_record` removes the whole set; taking one of
+three A records away is a `put_record` with the other two.
+
+A **CNAME is the only record at its name** (RFC 1034 §3.6.2) — it says "this name is that other
+one", which nothing else at the name could then be about. So a CNAME beside other records, other
+records beside a CNAME, and a CNAME at the apex (which holds the zone's SOA and NS) are all HTTP
+409. Giving a CNAME more than one value raises `ValueError` here first.
+
+Names are normalised: lower case, no trailing dot. An owner name can be `ZONE_APEX`, the empty
+string, a bare label like `www`, or the whole name — all four mean something unambiguous and all
+read back as the whole name. A name outside the zone is refused rather than silently rehomed, and a
+`list_records` filtered by one is a 400 rather than an empty page, since empty would read as "no
+such record" for a question about another zone.
+
+**Two refusals that look like bugs and are not.** A zone of another account answers 404, exactly as
+one that does not exist — the caller may not touch it either way, and "it exists, but not for you"
+would say who else is using the installation. And a zone name already served anywhere in the
+installation is a 409 even from a different account, because a name can be authoritative in one
+zone only; it is one of the few things in euclid that is not scoped to an account. Zones inside the
+domain euclid gives the things it runs are refused too: those names are made rather than stored, so
+a zone there would either hide them or be hidden by them depending on which was more specific.
+
+`get_answer` resolves over the catalogue the DNS side serves, not the database — which is the point,
+since it shows what a record *does* rather than what was stored. It also means **a write is not
+instantly visible everywhere**: a record written here is answered within a moment on this instance
+and within `euclid.modules.eds.refresh-seconds` on any other, so a test that writes a record and
+immediately expects another instance to resolve it will flake. `authoritative` false with
+`rcode` `REFUSED` means no zone here covers the name at all — what the DNS port would forward
+upstream, reported rather than guessed at.
 
 ## Writing a module of your own
 

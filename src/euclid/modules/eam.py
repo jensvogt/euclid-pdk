@@ -33,6 +33,7 @@ from ..url import authority_of, host_header_of, scheme_of, strip_trailing_slash
 if TYPE_CHECKING:  # pragma: no cover - the runtime imports are inside the methods that need them
     from .ead import EuclidEad
     from .eag import EuclidEag
+    from .eds import EuclidEds
     from .eap import EuclidEap
     from .ees import EuclidEes
     from .ekm import EuclidEkm
@@ -918,6 +919,12 @@ class EuclidSession:
         from .ead import EuclidEad
 
         return self._module("ead", EuclidEad)
+
+    def eds(self) -> "EuclidEds":
+        """EDS - euclid's domain name service - on this session's credentials."""
+        from .eds import EuclidEds
+
+        return self._module("eds", EuclidEds)
 
     def _module(self, name: str, factory: Callable[["EuclidSession"], Any]) -> Any:
         """The one client this session has for a module, built the first time it is asked for.
