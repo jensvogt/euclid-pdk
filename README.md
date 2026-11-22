@@ -286,7 +286,7 @@ connection.
 | `upload_directory`, `download_bucket` | a local directory tree, one object per file |
 | `get_object_size`, `verify_objects` | one object's size; checking a bucket's bytes against its rows |
 | `stop_bucket`, `start_bucket` | refusing writes without hiding what is stored |
-| `set_bucket_versioning`, `list_object_versions` | keeping what an overwrite replaced |
+| `set_bucket_versioning`, `set_bucket_max_versions`, `list_object_versions` | keeping what an overwrite replaced |
 | `set_bucket_lifecycle`, `get_bucket_lifecycle`, `delete_bucket_lifecycle` | when objects are archived |
 | `archive_object`, `restore_object` | moving one object's bytes, on demand |
 | `list_objects`, `copy_object`, `move_object`, `rename_object` | objects |
@@ -324,6 +324,21 @@ Versioning applies to writes from here on: turning it on recovers nothing alread
 turning it off deletes none of the versions already kept — what it stops is new ones being made. A
 listing's `versioning` flag is the bucket's rather than the key's, which is what explains a single
 version coming back.
+
+`max_versions` caps how many versions of a key are kept before the oldest is pruned; zero keeps
+every one, which is a bucket that grows with every overwrite. `set_bucket_max_versions` sends only
+the cap, which the server reads as "leave the versioning setting alone" — so capping a bucket
+cannot turn versioning on by accident.
+
+A version can be read, downloaded and deleted individually: `get_object(..., version_id=)`,
+`download_file(..., version_id=)` and `delete_object(ern, version_id=)`. Deleting without one
+removes the key as a whole; naming one removes that version and leaves the others, which is how a
+bad overwrite is undone rather than compounded.
+
+**`StoredObject.unchanged` is worth branching on.** On a bucket that keeps versions, writing the
+bytes a key already holds stores nothing and answers with the version that was already there — so a
+caller counting versions, or logging what it wrote, would otherwise record a write that never
+happened.
 
 Lifecycle rules **replace** rather than merge, and where several match a key the longest prefix
 wins, so a general rule can be given an exception without being rewritten. `delete_bucket_lifecycle`

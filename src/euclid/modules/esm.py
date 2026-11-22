@@ -331,8 +331,9 @@ class EuclidEsm(ModuleClient):
         """Lets a bucket accept writes again."""
         return BucketStoppedResult.from_json(self._call("start-bucket", {"ern": bucket_ern}))
 
-    def set_bucket_versioning(self, bucket_ern: str, enabled: bool = True) -> BucketVersioningResult:
-        """Makes an overwrite keep the version it replaced, rather than replacing it.
+    def set_bucket_versioning(self, bucket_ern: str, enabled: bool = True,
+                              max_versions: int | None = None) -> BucketVersioningResult:
+        """Makes an overwrite keep the version it replaced, and says how many to keep.
 
         Off until it is turned on, which is how buckets have always behaved: writing a key that
         exists overwrites it and the bytes that were there are gone. With this on, the old version
@@ -341,9 +342,38 @@ class EuclidEsm(ModuleClient):
         Applies to writes from here on. Turning it on does not recover a version overwritten
         before, and turning it off does not delete the versions already kept - what it stops is new
         ones being made.
+
+        :param enabled: whether to keep versions at all.
+        :param max_versions: how many versions of a key to keep before the oldest is pruned. Left
+            out, the bucket's own limit stays as it is. Zero keeps every one - a bucket that grows
+            with every overwrite, which is worth choosing on purpose.
+        :raises ValueError: if the limit is negative, which the server refuses anyway.
+
+        :meth:`set_bucket_max_versions` changes only the limit, for a bucket whose versioning
+        setting should be left alone.
         """
+        if max_versions is not None and max_versions < 0:
+            raise ValueError("max_versions must be 0 (keep every version) or more")
+        payload: dict[str, Any] = {"ern": bucket_ern, "enabled": enabled}
+        if max_versions is not None:
+            payload["maxVersions"] = max_versions
+        return BucketVersioningResult.from_json(self._call("set-bucket-versioning", payload))
+
+    def set_bucket_max_versions(self, bucket_ern: str, max_versions: int) -> BucketVersioningResult:
+        """Changes how many versions of a key a bucket keeps, without touching whether it keeps
+        any.
+
+        The same action as :meth:`set_bucket_versioning` with only the limit sent, which is what
+        the server reads as "leave the setting alone" - so this cannot turn versioning on by
+        accident while capping it.
+
+        :param max_versions: the limit; 0 keeps every version.
+        :raises ValueError: if the limit is negative.
+        """
+        if max_versions < 0:
+            raise ValueError("max_versions must be 0 (keep every version) or more")
         return BucketVersioningResult.from_json(self._call("set-bucket-versioning", {
-            "ern": bucket_ern, "enabled": enabled}))
+            "ern": bucket_ern, "maxVersions": max_versions}))
 
     def list_object_versions(self, bucket_ern: str, key: str) -> ListObjectVersionsResult:
         """Every version stored under one key, newest first.
@@ -527,9 +557,18 @@ class EuclidEsm(ModuleClient):
         return self._number("count-objects", {"ern": bucket_ern, "prefix": prefix,
                                               "includeDirectories": include_directories}, "count")
 
-    def delete_object(self, ern: str) -> None:
-        """Deletes one object, by its own ERN."""
-        self._call("delete-object", {"ern": ern})
+    def delete_object(self, ern: str, version_id: str = "") -> None:
+        """Deletes one object, by its own ERN.
+
+        :param version_id: one version to delete rather than the key. Left empty on a bucket that
+            keeps versions, this deletes the key as a whole; naming a version removes only that
+            one and leaves the others, which is how a bad overwrite is undone rather than
+            compounded.
+        """
+        payload: dict[str, Any] = {"ern": ern}
+        if version_id:
+            payload["versionId"] = version_id
+        self._call("delete-object", payload)
 
     def delete_objects(self, bucket_ern: str, keys: Sequence[str],
                        background: bool = False) -> DeleteObjectsResult:
@@ -683,15 +722,19 @@ class EuclidEsm(ModuleClient):
         response = self._post_bytes("put-object", data, headers)
         return StoredObject.from_json(self._result("put-object", response))
 
-    def get_object(self, bucket_ern: str, key: str, max_inline_size: int = DEFAULT_PART_SIZE) -> bytes:
+    def get_object(self, bucket_ern: str, key: str, max_inline_size: int = DEFAULT_PART_SIZE,
+                   version_id: str = "") -> bytes:
         """Downloads an object's bytes in a single request.
 
         The size limit is the server's to enforce rather than this client's: a download's size is
         not known until the server is asked, unlike an upload's, so the caller declares how large a
         response it is willing to take and an object at or above that comes back as HTTP 413.
         :meth:`download_file` uses exactly that to decide whether an object needs the multipart path.
+
+        :param version_id: one version to read rather than whatever the key now holds - the way
+            back to what an overwrite replaced, on a bucket that keeps versions.
         """
-        response = self._get_object(bucket_ern, key, max_inline_size)
+        response = self._get_object(bucket_ern, key, max_inline_size, version_id)
         if not response.ok:
             raise EuclidServiceError(TARGET, "get-object", response.status, response.text)
         return response.content
@@ -736,7 +779,7 @@ class EuclidEsm(ModuleClient):
         return self._complete_upload(upload.upload_id, attributes, system_attributes)
 
     def download_file(self, bucket_ern: str, key: str, file: str | Path, part_size: int = DEFAULT_PART_SIZE,
-                      concurrency: int = DEFAULT_CONCURRENCY) -> int:
+                      concurrency: int = DEFAULT_CONCURRENCY, version_id: str = "") -> int:
         """Downloads an object to a local file, fetching its parts several at a time.
 
         An object that fits in one part skips multipart entirely. Unlike an upload - whose source
@@ -745,6 +788,7 @@ class EuclidEsm(ModuleClient):
 
         Missing parent directories are created. Returns the number of bytes written.
 
+        :param version_id: one version to fetch rather than whatever the key now holds.
         :raises ValueError: if ``part_size`` is less than a byte, which the server rejects too.
         """
         _check_part_size(part_size)
@@ -752,14 +796,14 @@ class EuclidEsm(ModuleClient):
         path = Path(file)
         path.parent.mkdir(parents=True, exist_ok=True)
 
-        inline = self._get_object(bucket_ern, key, part_size)
+        inline = self._get_object(bucket_ern, key, part_size, version_id)
         if inline.status != PAYLOAD_TOO_LARGE:
             if not inline.ok:
                 raise EuclidServiceError(TARGET, "get-object", inline.status, inline.text)
             path.write_bytes(inline.content)
             return len(inline.content)
 
-        download = self._create_download(bucket_ern, key, concurrency)
+        download = self._create_download(bucket_ern, key, concurrency, version_id)
         # Sized up front so that each part can be written at its own offset whatever order the parts
         # arrive in - the download's answer to upload_file() reading its source in order while
         # letting the parts themselves complete out of order.
@@ -921,14 +965,18 @@ class EuclidEsm(ModuleClient):
         """
         return AbortUploadResult.from_json(self._call("abort-upload", {"uploadId": upload_id}))
 
-    def _create_download(self, bucket_ern: str, key: str, concurrency: int) -> CreateDownloadResult:
+    def _create_download(self, bucket_ern: str, key: str, concurrency: int,
+                         version_id: str = "") -> CreateDownloadResult:
         """Opens a multipart download, which stages the object and says how large it is.
 
         Retried on 5xx: the session it opens is scratch state keyed by a fresh download ID, so a
         retried attempt starts a new one and the abandoned session is simply never used.
         """
+        payload: dict[str, Any] = {"bucketErn": bucket_ern, "key": key}
+        if version_id:
+            payload["versionId"] = version_id
         return CreateDownloadResult.from_json(self._call_with_retry(
-            "create-download", {"bucketErn": bucket_ern, "key": key},
+            "create-download", payload,
             {"x-euclid-expected-concurrency": str(concurrency)}))
 
     def _download_parts(self, download_id: str, total: int, part_size: int,
@@ -951,11 +999,14 @@ class EuclidEsm(ModuleClient):
         completing an upload is: failing here throws away every part already fetched."""
         self._call_with_retry("complete-download", {"downloadId": download_id})
 
-    def _get_object(self, bucket_ern: str, key: str, max_inline_size: int) -> Response:
+    def _get_object(self, bucket_ern: str, key: str, max_inline_size: int,
+                    version_id: str = "") -> Response:
         """The raw response, so a caller can tell an object that was too large from one that failed."""
-        return self._post_bytes("get-object", b"", {
-            "x-euclid-bucket-ern": bucket_ern, "x-euclid-key": key,
-            "x-euclid-part-size": str(max_inline_size)})
+        headers = {"x-euclid-bucket-ern": bucket_ern, "x-euclid-key": key,
+                   "x-euclid-part-size": str(max_inline_size)}
+        if version_id:
+            headers["x-euclid-version-id"] = version_id
+        return self._post_bytes("get-object", b"", headers)
 
     # -- transport ---------------------------------------------------------------------------
 

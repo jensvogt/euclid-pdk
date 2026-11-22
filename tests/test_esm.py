@@ -934,3 +934,100 @@ def test_a_bucket_and_an_object_carry_the_new_fields(gateway, esm):
 
     stored = esm.list_objects(BUCKET).objects[0]
     assert (stored.version_id, stored.lifecycle_state) == ("v2", "ARCHIVED")
+
+
+def test_a_version_can_be_read_deleted_and_downloaded(gateway, esm, storage, tmp_path):
+    """The way back to what an overwrite replaced, on a bucket that keeps versions."""
+    gateway.answer("esm", "delete-object", {"ern": "o-1"})
+
+    esm.delete_object("o-1", version_id="v1")
+    assert gateway.last().json() == {"ern": "o-1", "versionId": "v1"}
+
+    # Without one, the key goes as a whole, which is what it has always done.
+    esm.delete_object("o-1")
+    assert gateway.last().json() == {"ern": "o-1"}
+
+
+def test_reading_one_version_sends_it_as_a_header(gateway, esm, storage):
+    storage.objects[(BUCKET, "q3.pdf")] = b"the current bytes"
+
+    esm.get_object(BUCKET, "q3.pdf", version_id="v1")
+
+    assert gateway.last().headers["x-euclid-version-id"] == "v1"
+    # And nothing is sent when no version was asked for.
+    esm.get_object(BUCKET, "q3.pdf")
+    assert "x-euclid-version-id" not in gateway.last().headers
+
+
+def test_downloading_one_version_to_a_file(gateway, esm, storage, tmp_path):
+    storage.objects[(BUCKET, "q3.pdf")] = b"the current bytes"
+
+    written = esm.download_file(BUCKET, "q3.pdf", tmp_path / "q3.pdf", version_id="v1")
+
+    assert written == len(b"the current bytes")
+    assert gateway.last().headers["x-euclid-version-id"] == "v1"
+
+
+def test_capping_the_versions_a_bucket_keeps(gateway, esm):
+    gateway.answer("esm", "set-bucket-versioning", {"ern": BUCKET, "name": "reports",
+                                                    "versioning": True, "maxVersions": 5})
+
+    result = esm.set_bucket_versioning(BUCKET, max_versions=5)
+
+    assert gateway.last().json() == {"ern": BUCKET, "enabled": True, "maxVersions": 5}
+    assert (result.versioning, result.max_versions) == (True, 5)
+
+
+def test_capping_alone_leaves_the_versioning_setting_untouched(gateway, esm):
+    """Only the limit is sent, which is what the server reads as "leave the setting alone" - so
+    this cannot turn versioning on by accident while capping it."""
+    gateway.answer("esm", "set-bucket-versioning", {"ern": BUCKET, "versioning": False,
+                                                    "maxVersions": 3})
+
+    esm.set_bucket_max_versions(BUCKET, 3)
+
+    assert gateway.last().json() == {"ern": BUCKET, "maxVersions": 3}
+    assert "enabled" not in gateway.last().json()
+
+
+def test_a_negative_version_cap_says_so_before_the_round_trip(gateway, esm):
+    for call in (lambda: esm.set_bucket_versioning(BUCKET, max_versions=-1),
+                 lambda: esm.set_bucket_max_versions(BUCKET, -1)):
+        with pytest.raises(ValueError, match="0 .keep every version. or more"):
+            call()
+
+
+def test_an_unchanged_write_stored_nothing(gateway, esm, storage):
+    """On a bucket that keeps versions, writing the bytes a key already holds stores nothing - so a
+    caller counting versions would otherwise record a write that did not happen."""
+    gateway.answer("esm", "put-object", {"ern": "o-1", "bucketErn": BUCKET, "key": "q3.pdf",
+                                         "size": 8, "versionId": "v2", "unchanged": True})
+
+    stored = esm.put_object(BUCKET, "q3.pdf", b"a report")
+
+    assert stored.unchanged is True
+    # The version named is the one that already held these bytes.
+    assert stored.version_id == "v2"
+
+
+def test_a_bucket_reports_its_version_cap_and_directory_count(gateway, esm):
+    gateway.answer("esm", "get-bucket", {"bucket": {"name": "reports", "ern": BUCKET,
+                                                    "versioning": True, "maxVersions": 5,
+                                                    "objects": 40, "directories": 3}})
+
+    bucket = esm.get_bucket(BUCKET)
+
+    assert (bucket.max_versions, bucket.directories) == (5, 3)
+    # Counted separately from objects, since a listing leaves the markers out unless asked.
+    assert bucket.objects == 40
+
+
+def test_an_object_reports_when_it_was_read_and_when_a_restore_expires(gateway, esm):
+    gateway.answer("esm", "list-objects", {"total": 1, "objects": [
+        {"key": "q3.pdf", "ern": "o-1", "lastAccessed": "2026-11-20T09:00:00Z",
+         "restoredUntil": "2026-11-30T09:00:00Z", "lifecycleState": "STANDARD"}]})
+
+    stored = esm.list_objects(BUCKET).objects[0]
+
+    assert stored.last_accessed == "2026-11-20T09:00:00Z"
+    assert stored.restored_until == "2026-11-30T09:00:00Z"

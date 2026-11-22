@@ -85,6 +85,12 @@ class Bucket:
     #: Whether overwriting a key keeps the version it replaced - see
     #: :meth:`euclid.modules.esm.EuclidEsm.set_bucket_versioning`.
     versioning: bool = False
+    #: How many versions of a key are kept before the oldest is pruned. Zero keeps every one,
+    #: which is a bucket that grows with every overwrite.
+    max_versions: int = 0
+    #: How many of the objects are the zero-byte markers that stand for directories. Counted
+    #: separately from ``objects``, since a listing leaves them out unless asked for them.
+    directories: int = 0
     created: str = ""
     modified: str = ""
 
@@ -96,7 +102,8 @@ class Bucket:
             _json.string_map(document, "tags"), _json.flag(document, "encrypted"),
             _json.text(document, "encryptionKeyErn"), _json.flag(document, "internal"),
             _json.text(document, "priority"), _json.flag(document, "stopped"),
-            _json.flag(document, "versioning"),
+            _json.flag(document, "versioning"), _json.number(document, "maxVersions"),
+            _json.number(document, "directories"),
             _json.text(document, "created"), _json.text(document, "modified"))
 
 
@@ -124,6 +131,11 @@ class EsmObject:
     attributes: dict[str, Variant] = field(default_factory=dict)
     created: str = ""
     modified: str = ""
+    #: When the object was last read. What a lifecycle rule ages an object against.
+    last_accessed: str = ""
+    #: When a restore of this object expires, and it goes back to the archive. Empty on one that
+    #: is not restored - see :meth:`euclid.modules.esm.EuclidEsm.restore_object`.
+    restored_until: str = ""
 
     @staticmethod
     def from_json(document: Any) -> "EsmObject":
@@ -134,7 +146,8 @@ class EsmObject:
             _json.text(document, "contentType"), _json.text(document, "md5Sum"),
             _json.flag(document, "encrypted"), _json.text(document, "versionId"),
             _json.text(document, "lifecycleState"), Variant.map_from_json(attributes),
-            _json.text(document, "created"), _json.text(document, "modified"))
+            _json.text(document, "created"), _json.text(document, "modified"),
+            _json.text(document, "lastAccessed"), _json.text(document, "restoredUntil"))
 
 
 @dataclass
@@ -459,6 +472,11 @@ class StoredObject:
 
     ``put-object`` and ``complete-upload`` return the same payload, so a caller that needs the
     object's ERN does not have to take the multipart path to get one.
+
+    ``unchanged`` is the one field worth branching on. On a bucket that keeps versions, writing the
+    bytes a key already holds stores nothing and answers with the version that was already there -
+    so a caller counting versions, or logging what it wrote, would otherwise record a write that
+    did not happen.
     """
 
     ern: str = ""
@@ -468,13 +486,19 @@ class StoredObject:
     status: str = ""
     content_type: str = ""
     md5_sum: str = ""
+    #: The version this became, on a bucket that keeps them; empty otherwise. For an unchanged
+    #: write, the version that already held these bytes.
+    version_id: str = ""
+    #: Whether nothing was stored because the key already held exactly these bytes.
+    unchanged: bool = False
 
     @staticmethod
     def from_json(document: Any) -> "StoredObject":
         return StoredObject(
             _json.text(document, "ern"), _json.text(document, "bucketErn"), _json.text(document, "key"),
             _json.number(document, "size"), _json.text(document, "status"),
-            _json.text(document, "contentType"), _json.text(document, "md5Sum"))
+            _json.text(document, "contentType"), _json.text(document, "md5Sum"),
+            _json.text(document, "versionId"), _json.flag(document, "unchanged"))
 
 
 @dataclass
@@ -567,16 +591,19 @@ class BucketLifecycleResult:
 
 @dataclass
 class BucketVersioningResult:
-    """Whether a bucket keeps the version an overwrite replaced."""
+    """Whether a bucket keeps the version an overwrite replaced, and how many it keeps."""
 
     ern: str = ""
     name: str = ""
     versioning: bool = False
+    #: How many versions of a key are kept before the oldest is pruned; zero keeps every one.
+    max_versions: int = 0
 
     @staticmethod
     def from_json(document: Any) -> "BucketVersioningResult":
         return BucketVersioningResult(_json.text(document, "ern"), _json.text(document, "name"),
-                                      _json.flag(document, "versioning"))
+                                      _json.flag(document, "versioning"),
+                                      _json.number(document, "maxVersions"))
 
 
 @dataclass
