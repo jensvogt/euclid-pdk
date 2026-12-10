@@ -18,6 +18,8 @@ from euclid.modules import esm as esm_module
 from euclid.dto.esm import LifecycleRule
 from fake_storage import FakeStorage, bucket_ern
 from test_eam import prepared
+from euclid.dto import esm as esm_dto
+from euclid.match import CONTAINS, PREFIX
 
 BUCKET = bucket_ern("reports")
 
@@ -934,3 +936,137 @@ def test_a_bucket_and_an_object_carry_the_new_fields(gateway, esm):
 
     stored = esm.list_objects(BUCKET).objects[0]
     assert (stored.version_id, stored.lifecycle_state) == ("v2", "ARCHIVED")
+
+
+# -- copying a bucket -----------------------------------------------------------------------------
+
+
+def test_copying_a_bucket_answers_with_the_new_bucket_and_the_job_filling_it(gateway, esm):
+    gateway.answer("esm", "copy-bucket", {"name": "reports-2026", "ern": "ern:esm:bucket/reports-2026",
+                                          "jobId": "job-1", "sourceObjects": 1200, "sourceSize": 5 << 20},
+                   status=202)
+
+    copied = esm.copy_bucket("ern:esm:bucket/reports", "reports-2026")
+
+    assert gateway.last().json() == {"ern": "ern:esm:bucket/reports", "newName": "reports-2026",
+                                     "notify": False}
+    assert (copied.ern, copied.job_id, copied.source_objects) == ("ern:esm:bucket/reports-2026", "job-1", 1200)
+
+
+def test_a_copy_job_reports_progress_and_what_it_skipped(gateway, esm):
+    gateway.answer("esm", "get-copy-job", {
+        "jobId": "job-1", "sourceErn": "ern:a", "targetErn": "ern:b", "state": "RUNNING",
+        "copiedObjects": 500, "copiedSize": 1024, "linkedObjects": 498, "skippedObjects": 2,
+        "lastKey": "2026/06/x.pdf", "started": "2026-12-01T10:00:00Z", "modified": "2026-12-01T10:01:00Z"})
+
+    job = esm.get_copy_job("job-1")
+
+    assert gateway.last().json() == {"jobId": "job-1"}
+    assert job.running and (job.linked_objects, job.skipped_objects, job.last_key) == (498, 2, "2026/06/x.pdf")
+    assert job.finished == "" and job.error == ""
+
+
+def test_a_rename_says_what_outside_esm_was_repointed(gateway, esm):
+    gateway.answer("esm", "rename-bucket", {"name": "new", "ern": "ern:new", "objects": 3, "subscriptions": 1,
+                                            "applications": 2, "grants": 4, "routes": 1})
+
+    renamed = esm.rename_bucket("ern:old", "new")
+
+    assert (renamed.applications, renamed.grants, renamed.routes) == (2, 4, 1)
+
+
+# -- whether an object exists ---------------------------------------------------------------------
+
+
+def test_an_object_that_is_there(gateway, esm):
+    gateway.answer("esm", "get-bucket", {"bucket": {"name": "reports"}})
+    gateway.answer("esm", "get-object-size", {"size": 12})
+
+    assert esm.exists_object("reports", "2026/q3.pdf") is True
+    assert gateway.last().json() == {"bucketErn": "reports", "key": "2026/q3.pdf"}
+
+
+@pytest.mark.parametrize("status", [404, 409])
+def test_an_object_that_is_not_there_or_not_finished_uploading(gateway, esm, status):
+    """409 is a record whose upload has not completed: no bytes anybody can read yet."""
+    gateway.answer("esm", "get-bucket", {"bucket": {"name": "reports"}})
+    gateway.answer("esm", "get-object-size", {"error": "no"}, status=status)
+
+    assert esm.exists_object("reports", "2026/q3.pdf") is False
+
+
+def test_a_missing_bucket_is_not_a_missing_object(gateway, esm):
+    """"No" about a mistyped bucket name would send a caller on to upload on the strength of it."""
+    gateway.answer("esm", "get-bucket", {"error": "Bucket not found"}, status=404)
+
+    with pytest.raises(EuclidServiceError) as raised:
+        esm.exists_object("reprots", "2026/q3.pdf")
+
+    assert raised.value.status == 404
+    assert [r for r in gateway.requests if r.action == "get-object-size"] == []
+
+
+# -- verifying, and deleting what is found --------------------------------------------------------
+
+PAGE = {"bucketErn": "ern:b", "scanned": 3, "checked": 3, "problems": [
+    {"key": "a", "ern": "ern:a", "problem": "missing"},
+    {"key": "b", "ern": "ern:b-obj", "problem": "short"},
+    {"key": "c", "ern": "ern:c", "problem": "empty"}]}
+
+
+def test_a_verify_deletes_only_the_kinds_asked_for(gateway, esm):
+    gateway.answer("esm", "verify-objects", PAGE)
+    deleted = []
+    gateway.on("esm", "delete-object", lambda r: (deleted.append(r.json()["ern"]) or (200, {})))
+
+    page = esm.verify_objects("ern:b", delete_kinds=esm_dto.NOTHING_LEFT)
+
+    assert deleted == ["ern:a", "ern:c"]
+    assert [p.deleted for p in page.problems] == [True, None, True]
+
+
+def test_a_delete_that_is_refused_is_recorded_rather_than_raised(gateway, esm):
+    gateway.answer("esm", "verify-objects", PAGE)
+    gateway.answer("esm", "delete-object", {"error": "Access denied"}, status=403)
+
+    page = esm.verify_objects("ern:b", delete_kinds=["missing"])
+
+    assert page.problems[0].deleted is False
+    assert page.problems[0].delete_error == "HTTP 403: Access denied"
+
+
+def test_a_misspelt_kind_deletes_nothing_and_says_so(gateway, esm):
+    with pytest.raises(ValueError, match="unknown problem kinds"):
+        esm.verify_objects("ern:b", delete_kinds=["mising"])
+
+    assert [r for r in gateway.requests if r.action == "verify-objects"] == []
+
+
+# -- listing by level, and counting ---------------------------------------------------------------
+
+
+def test_listing_one_level(gateway, esm):
+    gateway.answer("esm", "list-objects", {"objects": [{"key": "2026/readme.txt"}], "total": 1,
+                                           "commonPrefixes": ["2026/q3/", "2026/q4/"]})
+
+    level = esm.list_objects("ern:b", "2026/", delimiter=esm_module.DELIMITER)
+
+    assert gateway.last().json()["delimiter"] == "/"
+    assert level.common_prefixes == ["2026/q3/", "2026/q4/"]
+
+
+@pytest.mark.parametrize("prefix, delimiter, match_type, message", [
+    ("2026/", "|", PREFIX, "delimiter must be"),
+    ("2026", "/", PREFIX, "must end in '/'"),
+    ("2026/", "/", CONTAINS, "match_type must be PREFIX"),
+])
+def test_a_level_is_a_path_not_a_search(gateway, esm, prefix, delimiter, match_type, message):
+    with pytest.raises(ValueError, match=message):
+        esm.list_objects("ern:b", prefix, delimiter=delimiter, match_type=match_type)
+
+
+def test_counting_buckets_is_a_one_row_listing(gateway, esm):
+    gateway.answer("esm", "list-buckets", {"buckets": [], "total": 17})
+
+    assert esm.count_buckets("rep", match_type=CONTAINS) == 17
+    assert gateway.last().json()["pageSize"] == 1

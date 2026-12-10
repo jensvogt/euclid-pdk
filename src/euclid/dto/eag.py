@@ -13,15 +13,43 @@ from typing import Any
 
 from . import _json
 
-__all__ = ["Route", "Listener", "ListenerCertificate", "ListListenersResult"]
+__all__ = ["Route", "RouteUpload", "Listener", "ListenerCertificate", "ListListenersResult"]
+
+
+@dataclass
+class RouteUpload:
+    """Where an upload route writes, and what it accepts.
+
+    The route is the endpoint rather than a way to one: a request's body is streamed into
+    ``bucket`` as an object, under ``key_prefix``, rather than forwarded anywhere.
+    """
+
+    #: The ERN of the bucket bodies are written to.
+    bucket: str = ""
+    #: The prefix every key is confined to; empty for the whole bucket.
+    key_prefix: str = ""
+    #: The largest body accepted, in bytes; 0 for no limit.
+    max_bytes: int = 0
+    #: How many bytes go to ESM per part as the body streams through.
+    part_size: int = 0
+    #: The content types accepted; empty for any.
+    content_types: list[str] = field(default_factory=list)
+
+    @staticmethod
+    def from_json(document: Any) -> "RouteUpload":
+        return RouteUpload(_json.text(document, "bucket"), _json.text(document, "keyPrefix"),
+                           _json.number(document, "maxBytes"), _json.number(document, "partSize"),
+                           _json.strings(document, "contentTypes"))
 
 
 @dataclass
 class Route:
     """One published path: what the gateway answers for, and where it sends it.
 
-    A route goes to an application euclid runs or to a euclid module, never to both and never to
-    neither - :attr:`is_module_route` says which this is. ``methods`` empty means every method.
+    A proxy route goes to an application euclid runs or to a euclid module, never to both and never
+    to neither - :attr:`is_module_route` says which this is. An upload route goes to neither: it
+    writes the request body into a bucket, described by ``upload``. ``methods`` empty means every
+    method.
     """
 
     route_id: str = ""
@@ -45,6 +73,11 @@ class Route:
     timeout: int = 0
     created: str = ""
     modified: str = ""
+    #: ``PROXY`` or ``UPLOAD`` - see :data:`~euclid.modules.eag.PROXY`.
+    type: str = ""
+    #: What an upload route writes and accepts. Always present, and only meaningful when
+    #: :attr:`is_upload_route`.
+    upload: RouteUpload = field(default_factory=RouteUpload)
 
     @staticmethod
     def from_json(document: Any) -> "Route":
@@ -56,12 +89,19 @@ class Route:
             _json.text(document, "moduleAction"), _json.strings(document, "methods"),
             _json.text(document, "authentication"), _json.flag(document, "active", True),
             _json.number(document, "timeout"),
-            _json.text(document, "created"), _json.text(document, "modified"))
+            _json.text(document, "created"), _json.text(document, "modified"),
+            _json.text(document, "type"),
+            RouteUpload.from_json(document.get("upload") if isinstance(document, dict) else None))
 
     @property
     def is_module_route(self) -> bool:
         """Whether this route reaches a euclid module rather than an application."""
         return bool(self.module_target)
+
+    @property
+    def is_upload_route(self) -> bool:
+        """Whether this route writes request bodies into a bucket rather than forwarding them."""
+        return self.type == "UPLOAD"
 
 
 @dataclass

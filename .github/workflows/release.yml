@@ -1,0 +1,87 @@
+name: release
+
+# Every merge into main is a release. The version is worked out from the commits merged since the
+# last one (see .github/scripts/release.py): a breaking change is major (minor while on 0.x), a feat
+# is minor, and anything else a patch. The release commit and tag are pushed with the workflow's
+# own token, which by design triggers no further workflows - so this run is not set off again by its
+# own commit, and publish.yml is started explicitly at the end rather than by the tag.
+on:
+  push:
+    branches: [main]
+
+# One release at a time, in merge order: two merges close together must not both claim the same
+# next version. Queued rather than cancelled, so neither merge goes unreleased.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: ${{ !startsWith(github.event.head_commit.message, 'chore(release):') }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Test
+        run: pytest -q
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # the release commit, the tag and the GitHub release
+      actions: write    # starting publish.yml
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The whole history and the tags: the version comes from what was merged since the last
+          # tag. And main as it is now, which a queued run needs after the run before it released.
+          fetch-depth: 0
+          ref: main
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Work out the version
+        id: plan
+        run: python .github/scripts/release.py plan
+
+      - name: Commit, tag and push
+        if: steps.plan.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          python .github/scripts/release.py bump "$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(release): $VERSION"
+          git tag -a "v$VERSION" -m "euclid-pdk $VERSION"
+          # Atomic: a pushed tag whose commit main never got, or the reverse, is a release that
+          # half happened.
+          git push --atomic origin main "v$VERSION"
+
+      - name: GitHub release
+        if: steps.plan.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: gh release create "v$VERSION" --title "euclid-pdk $VERSION" --notes-file release-notes.md
+
+      # A workflow_dispatch is the one event the workflow token may start another workflow with.
+      # Run at the tag, publish.yml checks the tag against pyproject.toml exactly as for a tag
+      # someone pushed by hand, and PyPI's trusted publisher stays the one configured for it.
+      - name: Publish to PyPI
+        if: steps.plan.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: gh workflow run publish.yml --ref "v$VERSION"

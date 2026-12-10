@@ -313,3 +313,58 @@ def test_metrics_and_call(gateway, eds):
     assert eds.metrics() == {"items": [{"name": "eds-queries", "value": 42}]}
     assert eds.call("some-future-action", {"x": 1}) == {"ok": True}
     assert gateway.last().json() == {"x": 1}
+
+
+# -- changing in place ----------------------------------------------------------------------------
+
+
+def test_updating_a_zone_sends_only_what_was_given(gateway, eds):
+    gateway.answer("eds", "update-zone", dict(ZONE, ttl=600))
+
+    zone = eds.update_zone("example.com", ttl=600)
+
+    assert gateway.last().json() == {"name": "example.com", "ttl": 600}
+    assert zone.ttl == 600
+
+
+def test_an_empty_description_clears_it_rather_than_being_left_out(gateway, eds):
+    gateway.answer("eds", "update-zone", dict(ZONE, description=""))
+
+    eds.update_zone("example.com", description="")
+
+    assert gateway.last().json() == {"name": "example.com", "description": ""}
+
+
+@pytest.mark.parametrize("ttl, description, message", [
+    (None, None, "nothing to change"),
+    (0, None, "0 is not a zone's TTL"),
+    (MAX_TTL + 1, None, "between 1 and"),
+])
+def test_a_zone_update_that_could_not_mean_anything(gateway, eds, ttl, description, message):
+    with pytest.raises(ValueError, match=message):
+        eds.update_zone("example.com", ttl=ttl, description=description)
+
+
+def test_swapping_one_address_for_another(gateway, eds):
+    gateway.answer("eds", "update-record", {"zone": "example.com", "name": "www.example.com", "type": "A",
+                                            "ttl": 0, "values": ["10.0.0.1", "10.0.0.3"]})
+
+    record = eds.update_record("example.com", "www", A, add_values=["10.0.0.3"], remove_values=["10.0.0.2"])
+
+    assert gateway.last().json() == {"zone": "example.com", "name": "www", "type": "A",
+                                     "addValues": ["10.0.0.3"], "removeValues": ["10.0.0.2"]}
+    assert record.values == ["10.0.0.1", "10.0.0.3"]
+
+
+def test_a_record_can_be_put_back_to_the_zones_ttl(gateway, eds):
+    """Zero is a setting on a record, unlike on a zone - so it is sent, not dropped."""
+    gateway.answer("eds", "update-record", {"name": "www.example.com", "type": "A", "ttl": 0})
+
+    eds.update_record("example.com", "www", A, ttl=ZONE_TTL)
+
+    assert gateway.last().json()["ttl"] == 0
+
+
+def test_a_record_update_with_nothing_in_it(gateway, eds):
+    with pytest.raises(ValueError, match="nothing to change"):
+        eds.update_record("example.com", "www", A)

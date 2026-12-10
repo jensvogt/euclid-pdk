@@ -15,6 +15,7 @@ from euclid.modules import ens as ens_module
 from euclid.modules.ens import EVERY_NAMESPACE, INSTALLATION_RETENTION, RETENTION_FOREVER, RUNNING, STOPPED
 from fake_queues import queue_ern
 from test_eam import prepared
+from euclid.match import REGEX
 
 TOPIC = "ern:euclid:ens:eu-central-1:000000000000:topic/order-events"
 QUEUE = queue_ern("orders")
@@ -467,3 +468,11 @@ def test_metadata_says_whether_a_topic_keeps_what_it_delivered(gateway, ens):
     # A topic the server said nothing about reads as keeping them, which is the default.
     gateway.answer("ens", "get-topic-metadata", {"name": "order-events", "ern": TOPIC})
     assert ens.get_topic_metadata(TOPIC).delete_after_delivery is False
+
+
+def test_counting_topics_is_a_one_row_listing(gateway, ens):
+    gateway.answer("ens", "list-topics", {"topics": [], "total": 4})
+
+    assert ens.count_topics("^order", match_type=REGEX) == 4
+    sent = gateway.last().json()
+    assert (sent["pageSize"], sent["matchType"]) == (1, "regex")

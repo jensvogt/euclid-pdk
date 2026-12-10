@@ -194,11 +194,36 @@ Two, both narrow on purpose:
 For a process that outlives its token, set `session.token_provider` to something that re-reads the
 credentials file; the retry then has a fresh token to use.
 
+### Searching a listing
+
+Every list method that takes a `prefix` also takes a `match_type`, which says what the text is:
+
+```python
+from euclid.match import CONTAINS, REGEX
+
+session.eqs().list_queues("orders", match_type=CONTAINS)
+session.esm().list_objects(bucket_ern, r"^2026/q[34]/.*\.pdf$", match_type=REGEX)
+session.eqs().list_messages(queue_ern, body="order 17", match_type=CONTAINS)
+```
+
+`PREFIX` (the default), `ENDS_WITH` and `CONTAINS` take the text literally, so `a.b` does not also
+find `aXb`; `REGEX` reads it as MongoDB's (PCRE) dialect, unanchored unless it starts with `^` or
+ends with `$`. The server refuses an expression it cannot compile with a 400 rather than answering
+an empty page, which would read as "nothing matched". `total` on a page counts the matches. The
+default is left out of the request rather than sent, so a listing that asks for nothing new is the
+one an older server already understood.
+
+That covers users, groups, accounts, namespaces and roles in EAM, and applications, routes, keys,
+certificates, tables, topics, queues, a queue's messages (by body), buckets, objects and their
+count, secrets and transfer servers. `count_queues`, `count_topics` and `count_buckets` are the
+total of a one-row listing, which is how `euclid-cli` counts them too.
+
 ## What EAM covers
 
 | Method | Action |
 | --- | --- |
 | `list_users`, `get_user`, `register`, `delete_user`, `change_userid` | users |
+| `copy_user`, `copy_user_group` | a new user who stands where another stands; a group with another's members and grants |
 | `change_email`, `list_my_accounts` | a user's address; the accounts this session may work in |
 | `change_password`, `reset_password` | your own password, given the current one; or somebody else's, as an administrator |
 | `create_access_key`, `list_access_keys`, `delete_access_key` | the caller's own signing credentials |
@@ -215,6 +240,12 @@ credentials file; the retry then has a fresh token to use.
 Several of these are administrator-only server-side; `session.is_admin` says whether the logged-in
 user is one, though the server enforces it regardless. `list_permissions` is the exception among
 the role actions: it is the vocabulary rather than anybody's access, so anyone logged in may read it.
+
+`copy_user` brings the original's account, region, grants and group memberships, and leaves behind
+what is a way of *being* the original - access keys, a federated identity, sessions. The copy needs
+its own password and its own email, since an email is unique across users. `copy_user_group` copies
+every member and grant; what it cannot copy is what a name means, so a copy of the administrators
+group makes nobody an administrator.
 
 ### Roles and grants
 
@@ -278,25 +309,40 @@ connection.
 
 | Method | Action |
 | --- | --- |
-| `create_bucket`, `list_buckets`, `get_bucket_ern`, `get_bucket_size`, `rename_bucket`, `delete_bucket` | buckets |
+| `create_bucket`, `list_buckets`, `count_buckets`, `get_bucket_ern`, `get_bucket_size`, `rename_bucket`, `delete_bucket` | buckets |
+| `copy_bucket`, `get_copy_job` | a new bucket configured like another, filled in the background |
+| `exists_bucket`, `exists_object` | whether something is there - and an exception, not `False`, when that could not be told |
 | `add_bucket_tag`, `set_bucket_tag`, `delete_bucket_tag` | bucket tags |
 | `set_bucket_internal` | whether a bucket is euclid's own plumbing, and so left out of listings |
 | `enable_encryption`, `disable_encryption` | encryption at rest, under an EKM key |
 | `put_object`, `get_object`, `upload_file`, `download_file`, `abort_upload` | an object's bytes |
 | `upload_directory`, `download_bucket` | a local directory tree, one object per file |
-| `get_object_size`, `verify_objects` | one object's size; checking a bucket's bytes against its rows |
+| `get_object_size`, `verify_objects` | one object's size; checking a bucket's bytes against its rows, and deleting what lost them |
 | `stop_bucket`, `start_bucket` | refusing writes without hiding what is stored |
 | `set_bucket_versioning`, `list_object_versions` | keeping what an overwrite replaced |
 | `set_bucket_lifecycle`, `get_bucket_lifecycle`, `delete_bucket_lifecycle` | when objects are archived |
 | `archive_object`, `restore_object` | moving one object's bytes, on demand |
-| `list_objects`, `copy_object`, `move_object`, `rename_object` | objects |
-| `count_objects`, `get_object_count` | how many there are: counted exactly, or the bucket's stored running total |
+| `list_objects`, `copy_object`, `move_object`, `rename_object` | objects - the whole subtree, or one level with `delimiter="/"` |
+| `count_objects`, `get_object_count` | how many there are, under a prefix or matching an expression; or the bucket's stored running total |
 | `delete_object`, `delete_objects`, `purge_bucket` | deleting them |
 | `touch_object` | re-announcing objects to listeners that missed their creation |
 | `add_object_attribute`, `set_object_attribute`, `list_object_attributes`, `delete_object_attribute` | user-defined attributes |
 | `subscribe`, `unsubscribe`, `list_subscriptions`, `parse_bucket_event` | announcing a bucket's events to a queue or a topic |
 | `metrics` | ESM's own metrics |
 | `call(action, payload)` | anything the server gained that this SDK has not wrapped yet |
+
+`copy_bucket` answers at once with the new bucket and a job id: the bucket is created there and
+then, with the source's key, versioning, lifecycle rules, priority and tags, and its objects follow
+in the background as a job any instance can resume. `get_copy_job` follows it. What is copied is
+what the source holds now - no versions, and archived objects skipped rather than restored - and an
+object costs no bytes where both buckets' files share a file system, being a hard link. `rename_bucket`
+now moves what outside ESM named the bucket as well - applications, grants and upload routes - and
+says how many of each; a bucket an application's `euclid/` folder declares is renamed there instead.
+
+`verify_objects(..., delete_kinds=NOTHING_LEFT)` deletes what it finds of the kinds named, as the
+page comes in and through `delete_object`, so counters, versions and events are what any delete
+gives. Each problem then says whether it was deleted; one that could not be is recorded rather than
+raised, so one refusal does not end a walk of the bucket.
 
 `upload_file` splits the file into 5 MiB parts and sends four at a time by default, reading it a
 part at a time rather than into memory; `download_file` tries a single request first and falls back
@@ -380,13 +426,13 @@ token quietly, and hashing raw bytes is exact here in a way it is not in every l
 
 | Method | Action |
 | --- | --- |
-| `create_queue`, `list_queues`, `get_queue_ern`, `get_queue_metadata`, `delete_queue` | queues |
+| `create_queue`, `list_queues`, `count_queues`, `get_queue_ern`, `get_queue_metadata`, `delete_queue` | queues |
 | `add_queue_tag`, `set_queue_tag`, `delete_queue_tag` | queue tags |
 | `stop_queue`, `start_queue`, `set_queue_visibility`, `purge_queue`, `purge_all_queues` | what a queue does |
 | `set_queue_delay`, `set_queue_max_message_length` | how long a send is held back, and how large it may be |
 | `set_queue_max_retries` | how often a message may be received before the dead letter queue |
 | `send_message`, `receive_messages`, `receive_all_messages`, `delete_message`, `delete_message_by_id` | messages |
-| `list_messages`, `get_message_count`, `get_message_metadata`, `set_message_visibility` | inspecting them |
+| `list_messages`, `get_message_count`, `get_message_metadata`, `set_message_visibility` | inspecting them - `list_messages` searching by body |
 | `get_message_attribute`, `set_message_attribute` | message attributes |
 | `redrive_dlq` | moving messages out of a dead letter queue |
 | `metrics`, `as_internal` | EQS's own metrics, and marking a caller's traffic as euclid's own |
@@ -451,7 +497,7 @@ instrumentation that polls every few seconds would otherwise keep a pool permane
 
 | Method | Action |
 | --- | --- |
-| `create_topic`, `list_topics`, `get_topic_ern`, `get_topic_metadata`, `delete_topic` | topics |
+| `create_topic`, `list_topics`, `count_topics`, `get_topic_ern`, `get_topic_metadata`, `delete_topic` | topics |
 | `add_topic_tag`, `set_topic_tag`, `delete_topic_tag` | topic tags |
 | `stop_topic`, `start_topic` | holding delivery, and letting it go again |
 | `resend_messages` | handing what the topic still holds to its subscribers again |
@@ -816,14 +862,21 @@ pool wants after a node joins or is drained, since the instances were placed aga
 existed when they started and nothing moves them on its own. Like a restart it is a request rather
 than an act, and like a restart it cycles the instances.
 
-`plan_infrastructure` is `apply_infrastructure` with nothing written. The `deleted` list is the half
-worth reading, and reading it *before* the apply is the whole point: a reconcile is full, so a
-resource the application created and the declaration no longer names is removed, taking a queue's
-messages or a bucket's objects with it.
+`plan_infrastructure` is `apply_infrastructure` with nothing written, and can be handed a
+declaration not yet stored — what `euclid-cli eap apply --dry-run` does with a folder. An apply
+creates what is missing, brings what exists into line with the settings the declaration names,
+adopts an untagged object of the right name, and makes the access grants exactly the ones asked for.
+What the application owned and no longer declares is removed **only when empty**: a queue with
+messages or a bucket with objects is in `kept`, with the reason, and stays owned so the next apply
+offers it again. `prune=False` keeps all of them. `deleted` and `kept` are the halves to read before
+the apply rather than after.
 
-`get_platform` and `list_platforms` read a *namespace's* declaration rather than one application's —
-the queues, topics and buckets several applications share. `owns` is what that declaration is
-answerable for, and is what a later apply compares against.
+`apply_platform` and `plan_platform` do the same for a *namespace's* declaration rather than one
+application's — the queues, topics and buckets several applications share, which applications then
+reach with `uses`. A platform owns and never uses, and its declaration travels with the request
+since there is no artifact to store it beside. `get_platform` and `list_platforms` read what was
+applied; `owns` is what a later apply compares against. Reading and merging an `euclid/` folder is
+the CLI's — these take the merged document.
 
 **Egress limits bound three different things**, which is why there are three numbers:
 `requests_per_second` is the sustained rate, `burst` how far above it a short spike may go, and
@@ -893,8 +946,10 @@ it regardless.
 | Method | Action |
 | --- | --- |
 | `create_route`, `create_module_route`, `get_route`, `list_routes`, `delete_route` | routes |
+| `create_upload_route` | a path whose request bodies are written into a bucket |
 | `timeout=` on a create or update | how long the gateway waits for this route's target |
 | `update_route`, `set_route_active` | changing one |
+| `copy_route`, `rename_route` | a new route made from another, with what differs; another name for one |
 | `list_listeners` | the ports the gateway answers on, and whether it is answering |
 | `metrics` | EAG's own metrics |
 | `call(action, payload)` | anything the server gained that this SDK has not wrapped yet |
@@ -926,6 +981,21 @@ two ports, two origins, and CORS between them.
 requires), `EUCLID_AUTH` (a euclid credential — token, RFC 9421 signature or SigV4 — verified before
 anything is forwarded), or `BASIC_AUTH` (HTTP Basic against a euclid user's password, for the
 callers a euclid credential does not suit).
+
+An **upload route** goes to neither: it is the endpoint, and streams each request body into a
+bucket as an object — how something outside euclid hands over a file with nothing but HTTP. It must
+authenticate (`EUCLID_AUTH` or `BASIC_AUTH`; a public write endpoint into somebody's bucket is
+refused), and can confine keys to a prefix, cap the size and restrict content types:
+
+```python
+eag.create_upload_route("partner-drop", "/upload", inbox_bucket_ern, authentication=BASIC_AUTH,
+                        key_prefix="partner/", max_bytes=50 << 20, content_types=["application/pdf"])
+```
+
+`copy_route` takes everything the source has and changes what it names, exactly as `update_route`
+would — the same path for another namespace without restating the rest. `rename_route` changes the
+name and nothing else, in one write, so the gateway never serves the route twice or not at all; a
+route an application's `euclid/` folder declares is renamed there instead.
 
 `set_route_active(route_id, False)` is how something stops being exposed in a hurry: the route stays
 exactly as it was and comes back the same, which deleting and recreating it would not guarantee.
@@ -1095,6 +1165,12 @@ clears, and `no_data_after_periods` how many empty intervals read as `NODATA` ra
 zero meaning a series that stops reporting is simply quiet. **`NODATA` counts as firing**
 (`Alert.is_firing`), because a series nobody is sending is not a series that is healthy.
 
+A rate is the exception to "silence": it writes no row for a period in which nothing happened, and
+that absence is a zero. So a rule on `instance-restarts` above 0 — EAP's count of instances that
+ended unasked, labelled `application` — fires on the period with a restart and clears by itself.
+`database-replica-healthy` and `database-replica-lag-seconds`, labelled `member`, are gauges: with
+`no_data_after_periods` set, a member that drops out of the replica set goes `NODATA`.
+
 `list_alerts` answers one entry per label combination per rule, not per rule, which is the
 granularity an alert actually fires at. `list_alert_history` is the transitions rather than the
 states — `OK` to `CRITICAL` is a page and the reverse is the all-clear — and is where "how long was
@@ -1197,8 +1273,8 @@ recorded, its entry landing in the trail it just pruned.
 
 | Method | Action |
 | --- | --- |
-| `create_zone`, `get_zone`, `list_zones`, `delete_zone` | the domains EDS answers for |
-| `put_record`, `delete_record`, `list_records` | the records in them |
+| `create_zone`, `get_zone`, `list_zones`, `update_zone`, `delete_zone` | the domains EDS answers for |
+| `put_record`, `update_record`, `delete_record`, `list_records` | the records in them |
 | `get_answer` | what the name server would say, without a DNS client |
 | `metrics` | EDS's own metrics |
 | `call(action, payload)` | anything the server gained that this SDK has not wrapped yet |
@@ -1229,8 +1305,11 @@ answer.is_answered, [r.value for r in answer.answers]
 
 **`put_record` replaces rather than adds.** A record *set* — every value at one name for one type —
 is what DNS actually stores, so three A records at one name are one call with three values, and a
-later call with one value leaves one, not four. `delete_record` removes the whole set; taking one of
-three A records away is a `put_record` with the other two.
+later call with one value leaves one, not four. `update_record` is the one that adds and removes
+values — removals first, so one call swaps an address for another, and each value to remove has to
+be there, since a typo that removed nothing would leave the address being served.
+`delete_record` removes the whole set. `update_zone` changes a zone's TTL and description and
+nothing else; its TTL is 1 or more there, because 0 means "the default" only on a create.
 
 A **CNAME is the only record at its name** (RFC 1034 §3.6.2) — it says "this name is that other
 one", which nothing else at the name could then be about. So a CNAME beside other records, other
@@ -1303,19 +1382,26 @@ does not.
 
 ### Releasing
 
-Bump `version` in `pyproject.toml` and `__version__` in `src/euclid/__init__.py` - they have to
-agree, and `.github/workflows/publish.yml` refuses to publish if they and the tag do not - then tag
-and push:
+Every merge into `main` is a release; there is nothing to do by hand.
+`.github/workflows/release.yml` runs the tests, works out the next version from the commits merged
+since the last tag, writes it into `pyproject.toml` and `src/euclid/__init__.py`, commits
+`chore(release): <version>`, tags `v<version>`, creates the GitHub release with the merged commits
+as its notes, and starts `publish.yml` at the tag.
 
-```bash
-git tag -a v0.3.0 -m "euclid-pdk 0.3.0"
-git push origin main v0.3.0
-```
+The version follows the conventional-commit prefix of what was merged:
 
-The tag runs the tests again (the test workflow triggers on branches, so a tag push would otherwise
-run nothing), builds the wheel and the sdist, checks them with `twine check --strict`, and uploads
-to PyPI. `workflow_dispatch` does the same for whatever `main` says, which is what a version whose
-tag predates this workflow needs.
+| Merged | Release |
+| --- | --- |
+| `feat!:`, `fix(eam)!:`, or a `BREAKING CHANGE:` footer | major - minor while on 0.x |
+| `feat:` | minor |
+| anything else - `fix:`, `docs:`, `chore:`, no prefix | patch |
+
+So a pull request's commit messages (or its title, when squash-merging) decide the number. Releases
+run one at a time in merge order, so two merges close together get two consecutive versions.
+
+`publish.yml` runs the tests again, checks the tag against the version in `pyproject.toml`, builds
+the wheel and the sdist, checks them with `twine check --strict`, and uploads to PyPI. A `v*` tag
+pushed by hand still publishes, and `workflow_dispatch` publishes whatever the chosen ref says.
 
 Publishing uses PyPI's trusted publishing rather than an API token: PyPI verifies the workflow's
 own OIDC identity, so there is no secret to rotate or leak. It has to be configured once, under the

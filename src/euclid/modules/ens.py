@@ -34,6 +34,7 @@ from ..dto.ens import (Message, Topic, CreateTopicResult, ListTopicsResult, Mess
                        TopicDeleteAfterDeliveryResult, TopicMaxMessageLengthResult, TopicMetadata,
                        TopicRetentionResult, TopicStateResult, UpdateMessageBodyResult)
 from ..exceptions import EuclidServiceError
+from ..match import PREFIX, with_match
 from .base import ModuleClient
 
 __all__ = ["EuclidEns", "TARGET", "QUEUE", "DEFAULT_MAX_MESSAGE_LENGTH", "RUNNING", "STOPPED",
@@ -89,11 +90,25 @@ class EuclidEns(ModuleClient):
         self._call("delete-topic", {"ern": ern})
 
     def list_topics(self, prefix: str = "", page_size: int = 10, page_index: int = 0,
-                    sort_column: str = "name", sort_direction: str = "asc") -> ListTopicsResult:
-        """One page of topics, and how many exist in total."""
-        return ListTopicsResult.from_json(self._call("list-topics", {
+                    sort_column: str = "name", sort_direction: str = "asc",
+                    match_type: str = PREFIX) -> ListTopicsResult:
+        """One page of topics, and how many exist in total.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
+        """
+        return ListTopicsResult.from_json(self._call("list-topics", with_match({
             "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
-            "sortColumn": sort_column, "sortDirection": sort_direction}))
+            "sortColumn": sort_column, "sortDirection": sort_direction}, match_type)))
+
+    def count_topics(self, prefix: str = "", match_type: str = PREFIX) -> int:
+        """How many topics there are, optionally only those whose name matches.
+
+        The total of a one-row :meth:`list_topics`, which is how ``euclid-cli ens get-topic-count``
+        answers it too: there is no counting action of its own.
+        """
+        return self.list_topics(prefix, page_size=1, match_type=match_type).total
 
     def get_topic(self, name_or_ern: str) -> Topic:
         """One topic, by name or by ERN.

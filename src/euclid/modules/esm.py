@@ -31,7 +31,8 @@ from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequenc
 
 from ..dto.com import Variant
 from ..dto.esm import (AbortUploadResult, Bucket, BucketEvent, BucketLifecycleResult,
-                       BucketStoppedResult, BucketVersioningResult, CreateBucketResult,
+                       BucketStoppedResult, BucketVersioningResult, CopyBucketResult, CopyJob,
+                       CreateBucketResult, PROBLEM_KINDS,
                        CreateDownloadResult, CreateUploadResult, DeleteBucketResult,
                        DeleteObjectsResult, DisableEncryptionResult, EnableEncryptionResult,
                        EsmObject, LifecycleRule, ListBucketsResult, ListObjectsResult,
@@ -41,12 +42,13 @@ from ..dto.esm import (AbortUploadResult, Bucket, BucketEvent, BucketLifecycleRe
                        TouchObjectResult, VerifyObjectsResult)
 from ..exceptions import EuclidServiceError
 from ..http.client import Response
+from ..match import PREFIX, with_match
 from .base import ModuleClient
 from .eam import EuclidSession
 
 __all__ = ["EuclidEsm", "parse_bucket_event", "TARGET", "QUEUE", "TOPIC",
            "OBJECT_CREATED", "OBJECT_UPDATED", "OBJECT_DELETED",
-           "DEFAULT_PART_SIZE", "DEFAULT_CONCURRENCY"]
+           "DEFAULT_PART_SIZE", "DEFAULT_CONCURRENCY", "DELIMITER"]
 
 TARGET = "esm"
 
@@ -59,6 +61,10 @@ TOPIC = "SNS"
 OBJECT_CREATED = "esm.object.created"
 OBJECT_UPDATED = "esm.object.updated"
 OBJECT_DELETED = "esm.object.deleted"
+
+#: The one delimiter :meth:`EuclidEsm.list_objects` accepts - the separator a key's parent path is
+#: cut at. Anything else is refused by the server.
+DELIMITER = "/"
 
 #: How much of a file goes into one part. Larger parts mean fewer round trips and more memory in
 #: flight; 5 MiB is what euclid-cli and euclid-jdk use, which is what makes a file uploaded by one
@@ -158,17 +164,31 @@ class EuclidEsm(ModuleClient):
 
     def list_buckets(self, prefix: str = "", page_size: int = 10, page_index: int = 0,
                      sort_column: str = "name", sort_direction: str = "asc",
-                     include_internal: bool = False) -> ListBucketsResult:
+                     include_internal: bool = False, match_type: str = PREFIX) -> ListBucketsResult:
         """One page of buckets, and how many exist in total.
 
         euclid's own buckets are left out unless ``include_internal`` asks for them, so a listing
         shows what a person would recognise rather than the artifact bucket applications are
-        deployed from.
+        deployed from. Only an administrator is answered; for anybody else the ask is dropped.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
         """
-        return ListBucketsResult.from_json(self._call("list-buckets", {
+        return ListBucketsResult.from_json(self._call("list-buckets", with_match({
             "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
             "sortColumn": sort_column, "sortDirection": sort_direction,
-            "includeInternal": include_internal}))
+            "includeInternal": include_internal}, match_type)))
+
+    def count_buckets(self, prefix: str = "", include_internal: bool = False,
+                      match_type: str = PREFIX) -> int:
+        """How many buckets there are, optionally only those whose name matches.
+
+        The total of a one-row :meth:`list_buckets`, which is how ``euclid-cli esm get-bucket-count``
+        answers it too.
+        """
+        return self.list_buckets(prefix, page_size=1, include_internal=include_internal,
+                                 match_type=match_type).total
 
     def get_bucket(self, name_or_ern: str) -> Bucket:
         """One bucket, by name or by ERN.
@@ -217,13 +237,51 @@ class EuclidEsm(ModuleClient):
         return self._number("get-bucket-size", {"ern": ern}, "size")
 
     def rename_bucket(self, ern: str, new_name: str) -> RenameBucketResult:
-        """Renames a bucket, and with it every object and subscription that named the old one.
+        """Renames a bucket, and with it everything that named the old one.
 
+        The objects and subscriptions in ESM, and outside it the applications, grants and API
+        gateway upload routes that named it by ERN - see :class:`~euclid.dto.esm.RenameBucketResult`.
         The ERN changes too, and nothing answers to the old one afterwards, so the one in the
-        result is what later calls have to use. Refused rather than merged when a bucket of the new
-        name already exists.
+        result is what later calls have to use.
+
+        Refused with HTTP 409 when a bucket of the new name already exists, and when the bucket is
+        declared by an application's ``euclid/`` folder: EAP finds it there by name, so renamed here
+        the next apply would create the old one again, empty. It is renamed in the folder instead.
+
+        A rename whose references could not all be moved is answered with HTTP 500 although the
+        bucket itself *was* renamed - the message says so, and running it again finds nothing left
+        under the old name in ESM.
         """
         return RenameBucketResult.from_json(self._call("rename-bucket", {"ern": ern, "newName": new_name}))
+
+    def copy_bucket(self, ern: str, new_name: str, notify: bool = False) -> CopyBucketResult:
+        """A new bucket configured like an existing one, and its objects copied into it.
+
+        The bucket is created at once, beside the source in its namespace, with the source's
+        encryption key, versioning, lifecycle rules, priority, tags and internal flag; the objects
+        follow in the background, as a job any instance can resume - so the answer is HTTP 202 and
+        a ``job_id`` for :meth:`get_copy_job`. The target's own counters move as the copy goes, so
+        :meth:`get_bucket_size` on it shows progress too.
+
+        What is copied is what the source holds now, not how it came to hold it: no versions, and
+        no archived objects - those are skipped rather than restored, and counted as skipped. A key
+        already in the target is never overwritten. Where both buckets' files are on one file
+        system an object costs no bytes, being a hard link to the source's file.
+
+        :param notify: raise an object-created event for each object placed, so subscriptions on
+            the new bucket see the copy as uploads. Off by default: a copy of a million objects is a
+            million events.
+        """
+        return CopyBucketResult.from_json(self._call("copy-bucket", {"ern": ern, "newName": new_name,
+                                                                     "notify": notify}))
+
+    def get_copy_job(self, job_id: str) -> CopyJob:
+        """How a bucket copy is getting on, or how it went - for a week after it finished.
+
+        A job whose target is in another account, or which this caller may not see, is a 404 like
+        one that does not exist: a job id is not a credential.
+        """
+        return CopyJob.from_json(self._call("get-copy-job", {"jobId": job_id}))
 
     def set_bucket_internal(self, ern: str, internal: bool = True) -> SetBucketInternalResult:
         """Marks a bucket as euclid's own plumbing, or stops doing so.
@@ -444,9 +502,9 @@ class EuclidEsm(ModuleClient):
     def get_object_size(self, ern: str = "", bucket_ern: str = "", key: str = "") -> int:
         """How many bytes one object holds, without fetching it.
 
-        Name it either by its own ``ern``, or by ``bucket_ern`` and ``key``. The server refuses an
-        archived object with HTTP 409 rather than answering: the size it could give is the row's,
-        and a caller sizing up a download wants to know the bytes are not there to be downloaded.
+        Name it either by its own ``ern``, or by ``bucket_ern`` and ``key`` - the bucket by name or
+        ERN. An object whose upload has not completed is refused with HTTP 409 rather than answered:
+        it has no final size yet.
 
         :raises ValueError: if the object is not named either way.
         """
@@ -455,8 +513,35 @@ class EuclidEsm(ModuleClient):
         payload = {"ern": ern} if ern else {"bucketErn": bucket_ern, "key": key}
         return self._number("get-object-size", payload, "size")
 
+    def exists_object(self, bucket: str, key: str) -> bool:
+        """Whether an object exists, by bucket and key.
+
+        The same three answers as :meth:`exists_bucket`: ``True``, ``False``, or an
+        :class:`~euclid.exceptions.EuclidServiceError` when the question could not be answered. A
+        bucket that is not there is that third answer rather than ``False`` - "no" about a mistyped
+        bucket name would send a caller on to upload, or to report a file missing, on the strength
+        of it. So the bucket is looked up first, which is what ``euclid-cli esm exists-object``
+        does too.
+
+        The key is matched exactly. An object still being uploaded counts as not there: it has no
+        bytes anybody can read yet, which is what a caller asking is almost always about.
+
+        :param bucket: the bucket's name or ERN.
+        :raises EuclidServiceError: if the question could not be answered - including HTTP 404 for
+            the bucket.
+        """
+        self.get_bucket(bucket)
+        try:
+            self.get_object_size(bucket_ern=bucket, key=key)
+        except EuclidServiceError as error:
+            # 409: the record is there, the upload is not finished.
+            if error.status in (404, 409):
+                return False
+            raise
+        return True
+
     def verify_objects(self, bucket_ern: str, after_key: str = "",
-                       limit: int = 1000) -> VerifyObjectsResult:
+                       limit: int = 1000, delete_kinds: Iterable[str] = ()) -> VerifyObjectsResult:
         """Checks that a page of a bucket's objects still have the bytes their rows describe.
 
         One page, deliberately: the check opens a file per object, so walking a large bucket is
@@ -475,28 +560,79 @@ class EuclidEsm(ModuleClient):
         ``skipped`` is not a failure: an archived object has no file where one is expected, which is
         exactly where its bytes are supposed to be.
 
+        What to do with an object reported here is to delete it and have it sent again - the bytes
+        are gone. ``delete_kinds`` does that as the page comes in, through :meth:`delete_object`
+        one object at a time, so the bucket's counters, its versions and the delete event are what
+        any other delete gives. :data:`~euclid.dto.esm.NOTHING_LEFT` is what ``euclid-cli esm
+        verify-objects --delete`` removes by default. Each problem of a kind asked for then says
+        whether it was deleted; one that could not be is recorded on it rather than raised, so one
+        refusal does not stop a walk of the bucket.
+
         :param limit: objects per page, 1 to 100000.
-        :raises ValueError: if the limit is outside that range, which the server refuses anyway.
+        :param delete_kinds: the problems to delete - any of :data:`~euclid.dto.esm.PROBLEM_KINDS`.
+            Empty, the default, deletes nothing.
+        :raises ValueError: if the limit is outside that range, which the server refuses anyway, or
+            a kind is unknown - a misspelt one would match nothing, and a walk of hours would end
+            having deleted none of what it was meant to.
         """
         if not 1 <= limit <= 100000:
             raise ValueError("limit must be between 1 and 100000")
-        return VerifyObjectsResult.from_json(self._call("verify-objects", {
+        kinds = set(delete_kinds)
+        if unknown := kinds - set(PROBLEM_KINDS):
+            raise ValueError(f"unknown problem kinds {sorted(unknown)}; known: {', '.join(PROBLEM_KINDS)}")
+        result = VerifyObjectsResult.from_json(self._call("verify-objects", {
             "bucketErn": bucket_ern, "afterKey": after_key, "limit": limit}))
+        for problem in result.problems:
+            if problem.problem not in kinds:
+                continue
+            try:
+                self.delete_object(problem.ern)
+                problem.deleted = True
+            except EuclidServiceError as error:
+                problem.deleted = False
+                problem.delete_error = f"HTTP {error.status}: {error.reason}"
+        return result
 
     # -- objects -----------------------------------------------------------------------------
 
     def list_objects(self, bucket_ern: str, prefix: str = "", page_size: int = 10, page_index: int = 0,
                      sort_column: str = "name", sort_direction: str = "asc",
-                     include_directories: bool = False) -> ListObjectsResult:
+                     include_directories: bool = False, match_type: str = PREFIX,
+                     delimiter: str = "") -> ListObjectsResult:
         """One page of a bucket's objects, and how many it holds in total.
 
         Keys are opaque strings, so a bucket only has "directories" in the sense that keys share a
         prefix; the markers for them are left out unless ``include_directories`` asks for them.
+
+        Two different questions, and ``delimiter`` is which one is asked. Without it ``prefix`` is
+        matched against every key and the answer is the whole subtree. With :data:`DELIMITER` it
+        names one level: the answer is the keys at that level, and what is below it comes back as
+        :attr:`~euclid.dto.esm.ListObjectsResult.common_prefixes` rather than as the keys inside.
+        A level is a path, so it then has to end in ``/`` (or be empty, for the top), and
+        ``match_type`` has to stay :data:`~euclid.match.PREFIX`.
+
+        :param match_type: how ``prefix`` is matched against the key. An expression starting with
+            ``^`` and a literal is narrowed by the key index; any other looks at every key in the
+            bucket, which is slow on a large one. ``total`` counts the matching keys. See
+            :mod:`euclid.match`.
+        :param delimiter: :data:`DELIMITER` to list one level; empty for the subtree.
+        :raises ValueError: for a delimiter other than ``/``, a level not ending in it, or a level
+            combined with a match type - all three of which the server refuses too.
         """
-        return ListObjectsResult.from_json(self._call("list-objects", {
+        if delimiter:
+            if delimiter != DELIMITER:
+                raise ValueError(f"delimiter must be {DELIMITER!r} - the separator a key's parent path is cut at")
+            if prefix and not prefix.endswith(DELIMITER):
+                raise ValueError("with a delimiter, prefix names a level and must end in '/'")
+            if match_type != PREFIX:
+                raise ValueError("a level is a path, not a search: match_type must be PREFIX with a delimiter")
+        payload: dict[str, Any] = {
             "bucketErn": bucket_ern, "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
             "sortColumn": sort_column, "sortDirection": sort_direction,
-            "includeDirectories": include_directories}))
+            "includeDirectories": include_directories}
+        if delimiter:
+            payload["delimiter"] = delimiter
+        return ListObjectsResult.from_json(self._call("list-objects", with_match(payload, match_type)))
 
     def get_object_count(self, bucket_ern: str) -> int:
         """The bucket's stored object count, without counting.
@@ -512,20 +648,27 @@ class EuclidEsm(ModuleClient):
         """
         return self._number("get-object-count", {"ern": bucket_ern}, "count")
 
-    def count_objects(self, bucket_ern: str, prefix: str = "", include_directories: bool = False) -> int:
-        """Counts a bucket's objects, exactly, optionally under a prefix.
+    def count_objects(self, bucket_ern: str, prefix: str = "", include_directories: bool = False,
+                      match_type: str = PREFIX) -> int:
+        """Counts a bucket's objects, optionally only those whose key matches.
 
-        This runs a query, so the figure is right at the moment of asking and costs what counting a
-        bucket's objects costs - on a bucket of a million, not nothing. :meth:`get_object_count`
-        reads the stored running total instead. Ask this one when the answer has to be right or has
-        to be about part of a bucket, and that one when it has to be cheap or is being polled.
+        With a ``prefix`` this runs a query, so the figure is right at the moment of asking and
+        costs what counting those objects costs - a regular expression that cannot use the key
+        index looks at every key in the bucket. Without one it is the whole bucket, and the server
+        answers from the bucket's own running totals instead of counting: one document read rather
+        than seconds on a bucket of millions. Those totals are moved by every write and recounted on
+        a schedule, so they are exact in practice, but a figure that has to be beyond doubt is the
+        one :meth:`list_objects` counts.
 
-        ``prefix`` is matched literally rather than as a glob; a bucket has "directories" only in
-        the sense that keys share a prefix. ``include_directories`` counts the zero-byte markers
-        that stand for them, which a listing and the bucket's own stored figure both leave out.
+        Unlike :meth:`get_object_count`, ``include_directories`` counts the zero-byte markers that
+        stand for "directories" here too.
+
+        :param match_type: how ``prefix`` is matched against the key - see :mod:`euclid.match`.
+            Literal unless :data:`~euclid.match.REGEX`, so ``a.b`` does not count ``aXb``.
         """
-        return self._number("count-objects", {"ern": bucket_ern, "prefix": prefix,
-                                              "includeDirectories": include_directories}, "count")
+        return self._number("count-objects", with_match({"ern": bucket_ern, "prefix": prefix,
+                                                         "includeDirectories": include_directories},
+                                                        match_type), "count")
 
     def delete_object(self, ern: str) -> None:
         """Deletes one object, by its own ERN."""
