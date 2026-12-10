@@ -21,12 +21,14 @@ from ..credentials import CachedCredentials, is_token_valid
 from ..credentials import load as load_credentials
 from ..credentials import save as save_credentials
 from ..credentials import update_namespace as update_cached_namespace
-from ..dto.eam import (AccessKey, Account, CreateAccessKeyResult, Grant, ListAccountsResult,
+from ..dto.eam import (AccessKey, Account, CopyUserGroupResult, CopyUserResult,
+                       CreateAccessKeyResult, Grant, ListAccountsResult,
                        ListGrantsResult, ListMyAccountsResult, ListNamespacesResult, ListRolesResult,
                        ListUserGroupsResult,
                        ListUsersResult, LoginResult, Namespace, PermissionCheck,
                        PermissionVocabulary, Role, User, UserGroup)
 from ..exceptions import EuclidAuthenticationError, EuclidServiceError
+from ..match import PREFIX, with_match
 from ..http.client import DEFAULT_CA_CERT_PATH, DEFAULT_TIMEOUT, EuclidHttpClient
 from ..url import authority_of, host_header_of, scheme_of, strip_trailing_slash
 
@@ -351,11 +353,17 @@ class EuclidSession:
     # -- users -------------------------------------------------------------------------------
 
     def list_users(self, prefix: str = "", page_size: int = 10, page_index: int = 0,
-                   sort_column: str = "userId", sort_direction: str = "asc") -> ListUsersResult:
-        """One page of users, and how many exist in total."""
-        return ListUsersResult.from_json(self._call("list-users", {
+                   sort_column: str = "userId", sort_direction: str = "asc",
+                   match_type: str = PREFIX) -> ListUsersResult:
+        """One page of users, and how many exist in total.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
+        """
+        return ListUsersResult.from_json(self._call("list-users", with_match({
             "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
-            "sortColumn": sort_column, "sortDirection": sort_direction}))
+            "sortColumn": sort_column, "sortDirection": sort_direction}, match_type)))
 
     def get_user(self, user_id: str) -> User:
         """One user, by the id they are known by.
@@ -381,6 +389,32 @@ class EuclidSession:
     def delete_user(self, user_id: str) -> None:
         """Deletes a user."""
         self._call("delete-user", {"userId": user_id})
+
+    def copy_user(self, user_id: str, new_user_id: str, password: str, email: str) -> CopyUserResult:
+        """Makes a new user who stands where an existing one stands. Administrator only.
+
+        The account, region and login switch come along, and so do the original's grants and group
+        memberships - which is :meth:`register` plus every grant and group-add the original ever
+        had, in one call, and why it is an administrator's. The id, password and email are the new
+        user's own. Access keys, a federated identity and sessions stay with the original, since
+        each of them is a way of *being* the original.
+
+        :param email: required, because an email is unique across users - the original's cannot be
+            shared, and an empty one collides with the next empty one.
+        :raises ValueError: if the password or email is empty, or the new id is the original's -
+            each refused by the server too.
+
+        Refused with HTTP 404 when there is no such user, and 409 when the new id or the email is
+        already somebody's.
+        """
+        if not password:
+            raise ValueError("the new user needs a password of their own")
+        if not email:
+            raise ValueError("the new user needs an email of their own: an email is unique across users")
+        if user_id == new_user_id:
+            raise ValueError(f"new_user_id is the id of the user being copied: {user_id}")
+        return CopyUserResult.from_json(self._call("copy-user", {
+            "userId": user_id, "newUserId": new_user_id, "password": password, "email": email}))
 
     # -- passwords ---------------------------------------------------------------------------
     #
@@ -502,12 +536,35 @@ class EuclidSession:
         return UserGroup.from_json(self._call("create-user-group", {
             "name": name, "description": description}).get("userGroup"))
 
+    def copy_user_group(self, name_or_ern: str, new_name: str) -> CopyUserGroupResult:
+        """Makes a new user group that is everything an existing one is. Administrator only.
+
+        Every member and every grant of the original comes along. What does not is what a *name*
+        means: a copy of the administrators group has its members and grants, and makes nobody an
+        administrator, because administrator status is membership of the group called that.
+
+        :param new_name: a name, not an ERN - the ERN is made from it.
+        :raises ValueError: if ``new_name`` is an ERN.
+
+        Refused with HTTP 404 when there is no such group, and 409 when the new name is taken.
+        """
+        if new_name.startswith("ern:"):
+            raise ValueError("new_name is a name, not an ERN - the ERN is built from it")
+        return CopyUserGroupResult.from_json(self._call("copy-user-group", {
+            "name": name_or_ern, "newName": new_name}))
+
     def list_user_groups(self, prefix: str = "", page_size: int = 10, page_index: int = 0,
-                         sort_column: str = "name", sort_direction: str = "asc") -> ListUserGroupsResult:
-        """One page of user groups, and how many exist in total."""
-        return ListUserGroupsResult.from_json(self._call("list-user-groups", {
+                         sort_column: str = "name", sort_direction: str = "asc",
+                         match_type: str = PREFIX) -> ListUserGroupsResult:
+        """One page of user groups, and how many exist in total.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
+        """
+        return ListUserGroupsResult.from_json(self._call("list-user-groups", with_match({
             "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
-            "sortColumn": sort_column, "sortDirection": sort_direction}))
+            "sortColumn": sort_column, "sortDirection": sort_direction}, match_type)))
 
     def get_user_group(self, name_or_ern: str) -> UserGroup:
         """One user group, by name or by ERN, with its members.
@@ -560,11 +617,17 @@ class EuclidSession:
         return Account.from_json(self._call("get-account", payload).get("account"))
 
     def list_accounts(self, prefix: str = "", page_size: int = 10, page_index: int = 0,
-                      sort_column: str = "accountId", sort_direction: str = "asc") -> ListAccountsResult:
-        """One page of accounts, and how many exist in total."""
-        return ListAccountsResult.from_json(self._call("list-accounts", {
+                      sort_column: str = "accountId", sort_direction: str = "asc",
+                      match_type: str = PREFIX) -> ListAccountsResult:
+        """One page of accounts, and how many exist in total.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
+        """
+        return ListAccountsResult.from_json(self._call("list-accounts", with_match({
             "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
-            "sortColumn": sort_column, "sortDirection": sort_direction}))
+            "sortColumn": sort_column, "sortDirection": sort_direction}, match_type)))
 
     def delete_account(self, account_id: str) -> None:
         """Deletes an account. Administrator only, and it must have no namespaces or grants left."""
@@ -578,11 +641,17 @@ class EuclidSession:
             "accountId": account_id, "name": name, "description": description}).get("namespace"))
 
     def list_namespaces(self, account_id: str, prefix: str = "", page_size: int = 10, page_index: int = 0,
-                        sort_column: str = "name", sort_direction: str = "asc") -> ListNamespacesResult:
-        """One page of an account's namespaces, and how many exist in total."""
-        return ListNamespacesResult.from_json(self._call("list-namespaces", {
+                        sort_column: str = "name", sort_direction: str = "asc",
+                        match_type: str = PREFIX) -> ListNamespacesResult:
+        """One page of an account's namespaces, and how many exist in total.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
+        """
+        return ListNamespacesResult.from_json(self._call("list-namespaces", with_match({
             "accountId": account_id, "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
-            "sortColumn": sort_column, "sortDirection": sort_direction}))
+            "sortColumn": sort_column, "sortDirection": sort_direction}, match_type)))
 
     def delete_namespace(self, account_id: str, name: str) -> None:
         """Deletes a namespace. Requires admin rights on the account, and no grants may remain."""
@@ -640,17 +709,21 @@ class EuclidSession:
 
     def list_roles(self, prefix: str = "", page_size: int = 10, page_index: int = 0,
                    sort_column: str = "name", sort_direction: str = "asc",
-                   include_builtin: bool = True) -> ListRolesResult:
+                   include_builtin: bool = True, match_type: str = PREFIX) -> ListRolesResult:
         """The roles that can be granted here: the built-ins, then this account's own.
 
         The built-ins come first and sit outside the paging - see
         :class:`~euclid.dto.eam.ListRolesResult` - and ``include_builtin=False`` leaves them out
-        for a caller listing only what this account wrote.
+        for a caller listing only what this account wrote. The search text filters both alike.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
         """
-        return ListRolesResult.from_json(self._call("list-roles", {
+        return ListRolesResult.from_json(self._call("list-roles", with_match({
             "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
             "sortColumn": sort_column, "sortDirection": sort_direction,
-            "includeBuiltin": include_builtin}))
+            "includeBuiltin": include_builtin}, match_type)))
 
     def delete_role(self, name: str) -> None:
         """Deletes a role of this account.

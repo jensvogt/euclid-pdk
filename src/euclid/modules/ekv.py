@@ -27,6 +27,7 @@ from typing import Any, Mapping
 
 from ..dto.ekv import Item, ListTablesResult, QueryResult, ScanResult, TableDescription
 from ..exceptions import EuclidServiceError
+from ..match import PREFIX, with_match
 from .base import ModuleClient
 
 __all__ = ["EuclidEkv", "TARGET", "STRING", "NUMBER", "BINARY",
@@ -134,11 +135,17 @@ class EuclidEkv(ModuleClient):
         return self.get_table(name)
 
     def list_tables(self, prefix: str = "", page_size: int = 10, page_index: int = 0,
-                    sort_column: str = "name", sort_direction: str = "asc") -> ListTablesResult:
-        """One page of tables, each described as :meth:`get_table` would describe it."""
-        return ListTablesResult.from_json(self._call("list-tables", {
+                    sort_column: str = "name", sort_direction: str = "asc",
+                    match_type: str = PREFIX) -> ListTablesResult:
+        """One page of tables, each described as :meth:`get_table` would describe it.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
+        """
+        return ListTablesResult.from_json(self._call("list-tables", with_match({
             "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
-            "sortColumn": sort_column, "sortDirection": sort_direction}))
+            "sortColumn": sort_column, "sortDirection": sort_direction}, match_type)))
 
     def delete_table(self, name: str) -> int:
         """Deletes a table and every item in it, and returns how many items went with it.

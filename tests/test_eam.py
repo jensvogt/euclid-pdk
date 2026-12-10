@@ -805,3 +805,50 @@ def test_listing_my_accounts_is_not_listing_every_account(gateway):
     # An account a grant reaches but whose record the caller may not read carries its id and
     # little else, which is deliberate rather than an error.
     assert result.accounts[1].name == ""
+
+
+# -- copying users and groups ---------------------------------------------------------------------
+
+
+def test_copying_a_user_says_how_much_of_the_originals_standing_came_along(gateway):
+    prepared(gateway)
+    gateway.answer("eam", "copy-user", {"user": {"userId": "alice", "email": "alice@example.com"},
+                                        "copiedFrom": "jens", "grants": 3, "groups": 2}, status=201)
+
+    with Euclid.for_server(gateway.base_url).login("jens", "secret") as session:
+        copied = session.copy_user("jens", "alice", "s3cret", "alice@example.com")
+
+    assert gateway.last().json() == {"userId": "jens", "newUserId": "alice", "password": "s3cret",
+                                     "email": "alice@example.com"}
+    assert (copied.user.user_id, copied.copied_from, copied.grants, copied.groups) == ("alice", "jens", 3, 2)
+
+
+@pytest.mark.parametrize("new_user_id, password, email, message", [
+    ("alice", "", "alice@example.com", "password"),
+    ("alice", "s3cret", "", "email of their own"),
+    ("jens", "s3cret", "jens2@example.com", "id of the user being copied"),
+])
+def test_a_copy_the_server_would_refuse_is_refused_here(gateway, new_user_id, password, email, message):
+    prepared(gateway)
+    with Euclid.for_server(gateway.base_url).login("jens", "secret") as session:
+        with pytest.raises(ValueError, match=message):
+            session.copy_user("jens", new_user_id, password, email)
+
+
+def test_copying_a_user_group(gateway):
+    prepared(gateway)
+    gateway.answer("eam", "copy-user-group", {"userGroup": {"name": "ops-2", "userIds": ["jens", "alice"]},
+                                              "copiedFrom": "ops", "members": 2, "grants": 5}, status=201)
+
+    with Euclid.for_server(gateway.base_url).login("jens", "secret") as session:
+        copied = session.copy_user_group("ops", "ops-2")
+
+    assert gateway.last().json() == {"name": "ops", "newName": "ops-2"}
+    assert (copied.user_group.name, copied.members, copied.grants) == ("ops-2", 2, 5)
+
+
+def test_a_group_copy_is_named_not_given_an_ern(gateway):
+    prepared(gateway)
+    with Euclid.for_server(gateway.base_url).login("jens", "secret") as session:
+        with pytest.raises(ValueError, match="not an ERN"):
+            session.copy_user_group("ops", "ern:eam:group/ops-2")

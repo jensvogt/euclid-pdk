@@ -14,6 +14,7 @@ import pytest
 from euclid import Euclid, EuclidServiceError
 from euclid.modules.eag import BASIC_AUTH, EUCLID_AUTH, HTTPS, MAX_ROUTE_TIMEOUT, NO_AUTH
 from test_eam import prepared
+from euclid.modules.eag import DEFAULT_UPLOAD_PART_SIZE, UPLOAD
 
 ROUTE = {"routeId": "orders", "ern": "ern:eag:route/orders", "accountId": "000000000000",
          "region": "eu-central-1", "namespace": "development", "path": "/api/orders",
@@ -315,3 +316,81 @@ def test_a_timeout_past_an_hour_says_so_before_the_round_trip(gateway, eag):
         eag.update_route("orders", timeout=-1)
 
     assert [r for r in gateway.requests if r.target == "eag"] == []
+
+
+# -- upload routes --------------------------------------------------------------------------------
+
+UPLOAD_ROUTE = {"routeId": "drop", "path": "/upload", "type": "UPLOAD", "authentication": "BASIC",
+                "upload": {"bucket": "ern:esm:bucket/inbox", "keyPrefix": "partner/", "maxBytes": 1048576,
+                           "partSize": 5242880, "contentTypes": ["application/pdf"]}}
+
+
+def test_creating_an_upload_route(gateway, eag):
+    gateway.answer("eag", "create-route", UPLOAD_ROUTE)
+
+    route = eag.create_upload_route("drop", "/upload", "ern:esm:bucket/inbox", authentication=BASIC_AUTH,
+                                    key_prefix="partner/", max_bytes=1048576,
+                                    content_types=["application/pdf"])
+
+    sent = gateway.last().json()
+    assert (sent["type"], sent["bucket"], sent["keyPrefix"]) == (UPLOAD, "ern:esm:bucket/inbox", "partner/")
+    assert (sent["partSize"], sent["contentTypes"]) == (DEFAULT_UPLOAD_PART_SIZE, ["application/pdf"])
+    # An upload route is the endpoint: no application, no module.
+    assert "applicationId" not in sent and "moduleTarget" not in sent
+    assert route.is_upload_route and not route.is_module_route
+    assert (route.upload.bucket, route.upload.max_bytes) == ("ern:esm:bucket/inbox", 1048576)
+
+
+def test_an_upload_route_without_authentication_is_refused_here(gateway, eag):
+    """A public write endpoint into somebody's bucket is not something to configure by default."""
+    with pytest.raises(ValueError, match="must authenticate"):
+        eag.create_upload_route("drop", "/upload", "ern:b", authentication=NO_AUTH)
+
+
+def test_a_proxy_route_reads_back_as_one(gateway, eag):
+    gateway.answer("eag", "get-route", {"routeId": "orders", "type": "PROXY", "applicationId": "orders"})
+
+    route = eag.get_route("orders")
+
+    assert not route.is_upload_route and route.upload.bucket == ""
+
+
+# -- copying and renaming -------------------------------------------------------------------------
+
+
+def test_copying_a_route_sends_only_what_changes(gateway, eag):
+    gateway.answer("eag", "copy-route", {"routeId": "orders-test", "namespace": "test"})
+
+    copy = eag.copy_route("orders", "orders-test", namespace="test", active=False)
+
+    assert gateway.last().json() == {"routeId": "orders", "newRouteId": "orders-test",
+                                     "namespace": "test", "active": False}
+    assert copy.namespace == "test"
+
+
+def test_a_copy_into_another_namespace_may_keep_its_name(gateway, eag):
+    gateway.answer("eag", "copy-route", {"routeId": "orders"})
+
+    eag.copy_route("orders", namespace="test")
+
+    assert "newRouteId" not in gateway.last().json()
+
+
+def test_an_update_can_change_an_upload_routes_settings(gateway, eag):
+    gateway.answer("eag", "update-route", UPLOAD_ROUTE)
+
+    eag.update_route("drop", max_bytes=0, content_types=[])
+
+    assert gateway.last().json() == {"routeId": "drop", "maxBytes": 0, "contentTypes": []}
+
+
+def test_renaming_a_route(gateway, eag):
+    gateway.answer("eag", "rename-route", {"routeId": "orders-v2"})
+
+    assert eag.rename_route("orders", "orders-v2").route_id == "orders-v2"
+    assert gateway.last().json() == {"routeId": "orders", "newRouteId": "orders-v2"}
+
+
+def test_a_rename_to_the_same_name_is_refused_here(gateway, eag):
+    with pytest.raises(ValueError, match="current name"):
+        eag.rename_route("orders", "orders")

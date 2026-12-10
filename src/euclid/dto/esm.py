@@ -27,6 +27,8 @@ __all__ = [
     "ListBucketsResult",
     "ListObjectsResult",
     "RenameBucketResult",
+    "CopyBucketResult", "CopyJob", "COPY_RUNNING", "COPY_FINISHED", "COPY_FAILED",
+    "MISSING", "EMPTY", "SHORT", "LONG", "MISMATCH", "UNREADABLE", "PROBLEM_KINDS", "NOTHING_LEFT",
     "SetBucketInternalResult", "SetBucketPriorityResult",
     "PurgeBucketResult",
     "DeleteObjectsResult",
@@ -221,15 +223,22 @@ class ListBucketsResult:
 
 @dataclass
 class ListObjectsResult:
-    """One page of objects, and how many the bucket holds in total."""
+    """One page of objects, and how many the bucket holds in total.
+
+    ``common_prefixes`` is only filled for a listing by level - one that named a ``delimiter`` - and
+    is then the "directories" directly below the level, each ending in the delimiter. ``objects``
+    and ``total`` are then the keys at the level itself rather than everything under it.
+    """
 
     objects: list[EsmObject] = field(default_factory=list)
     total: int = 0
+    common_prefixes: list[str] = field(default_factory=list)
 
     @staticmethod
     def from_json(document: Any) -> "ListObjectsResult":
         return ListObjectsResult([EsmObject.from_json(o) for o in _json.documents(document, "objects")],
-                                 _json.number(document, "total"))
+                                 _json.number(document, "total"),
+                                 _json.strings(document, "commonPrefixes"))
 
 
 @dataclass
@@ -238,17 +247,102 @@ class RenameBucketResult:
 
     The ERN is new as well as the name, so this is the one later calls have to use - nothing
     answers to the old one afterwards.
+
+    The last three are what outside ESM named the bucket and was moved with it: applications whose
+    artifact bucket or resources named it, grants on it or on objects in it, and API gateway upload
+    routes writing into it. Without them an application would fail to fetch its artifact on its
+    next start, and an upload route would answer "bucket not found".
     """
 
     name: str = ""
     ern: str = ""
     objects: int = 0
     subscriptions: int = 0
+    applications: int = 0
+    grants: int = 0
+    routes: int = 0
 
     @staticmethod
     def from_json(document: Any) -> "RenameBucketResult":
         return RenameBucketResult(_json.text(document, "name"), _json.text(document, "ern"),
-                                  _json.number(document, "objects"), _json.number(document, "subscriptions"))
+                                  _json.number(document, "objects"), _json.number(document, "subscriptions"),
+                                  _json.number(document, "applications"), _json.number(document, "grants"),
+                                  _json.number(document, "routes"))
+
+
+@dataclass
+class CopyBucketResult:
+    """The bucket a copy made, at once, and the job filling it.
+
+    The bucket exists when this comes back; its objects do not yet. ``job_id`` is what
+    :meth:`~euclid.modules.esm.EuclidEsm.get_copy_job` follows, and ``source_objects`` and
+    ``source_size`` are what the source held when the copy began - the figures to measure the job's
+    progress against.
+    """
+
+    name: str = ""
+    ern: str = ""
+    job_id: str = ""
+    source_objects: int = 0
+    source_size: int = 0
+
+    @staticmethod
+    def from_json(document: Any) -> "CopyBucketResult":
+        return CopyBucketResult(_json.text(document, "name"), _json.text(document, "ern"),
+                                _json.text(document, "jobId"), _json.number(document, "sourceObjects"),
+                                _json.number(document, "sourceSize"))
+
+
+#: A copy job's states. ``RUNNING`` covers one waiting to be resumed after the instance working on
+#: it stopped: a job is not failed by an interruption, only by its target going away.
+COPY_RUNNING = "RUNNING"
+COPY_FINISHED = "FINISHED"
+COPY_FAILED = "FAILED"
+
+
+@dataclass
+class CopyJob:
+    """How a bucket copy is getting on, or how it went.
+
+    ``copied_objects`` counts what was placed, directory markers included. ``linked_objects`` is
+    the part of that which cost no bytes: a hard link to the source's file, which is safe because
+    ESM never changes an object file once written. ``skipped_objects`` is not a failure count -
+    an archived object is skipped because its bytes are in an archive rather than a file of their
+    own, and has to be restored and copied by itself.
+
+    ``last_key`` is the cursor: the job resumes after it, on whichever instance picks it up.
+    """
+
+    job_id: str = ""
+    source_ern: str = ""
+    target_ern: str = ""
+    #: :data:`COPY_RUNNING`, :data:`COPY_FINISHED` or :data:`COPY_FAILED`.
+    state: str = ""
+    copied_objects: int = 0
+    copied_size: int = 0
+    linked_objects: int = 0
+    skipped_objects: int = 0
+    last_key: str = ""
+    started: str = ""
+    modified: str = ""
+    #: Empty while the job runs.
+    finished: str = ""
+    #: Why it failed; empty unless it did.
+    error: str = ""
+
+    @property
+    def running(self) -> bool:
+        return self.state == COPY_RUNNING
+
+    @staticmethod
+    def from_json(document: Any) -> "CopyJob":
+        return CopyJob(_json.text(document, "jobId"), _json.text(document, "sourceErn"),
+                       _json.text(document, "targetErn"), _json.text(document, "state"),
+                       _json.number(document, "copiedObjects"), _json.number(document, "copiedSize"),
+                       _json.number(document, "linkedObjects"), _json.number(document, "skippedObjects"),
+                       _json.text(document, "lastKey"), _json.text(document, "started"),
+                       _json.text(document, "modified"), _json.text(document, "finished"),
+                       _json.text(document, "error"))
 
 
 @dataclass
@@ -674,6 +768,24 @@ class ListObjectVersionsResult:
             _json.number(document, "total"))
 
 
+#: What :class:`ObjectProblem` ``problem`` says is wrong with an object's file. No file at all:
+MISSING = "missing"
+#: A file of no bytes, for an object that has some.
+EMPTY = "empty"
+#: Fewer bytes than the row says.
+SHORT = "short"
+#: More bytes than the row says.
+LONG = "long"
+#: An encrypted file whose header records a different length than the object does.
+MISMATCH = "mismatch"
+#: A file that could not be opened or read; ``detail`` says why.
+UNREADABLE = "unreadable"
+PROBLEM_KINDS = (MISSING, EMPTY, SHORT, LONG, MISMATCH, UNREADABLE)
+#: The kinds with nothing left worth keeping - what ``euclid-cli esm verify-objects --delete``
+#: deletes unless told otherwise.
+NOTHING_LEFT = (EMPTY, MISSING)
+
+
 @dataclass
 class ObjectProblem:
     """One object whose stored bytes do not match what the row says about them.
@@ -697,6 +809,11 @@ class ObjectProblem:
     created: str = ""
     #: Whatever more the server had to say. Sent only when there is something.
     detail: str = ""
+    #: Set by :meth:`~euclid.modules.esm.EuclidEsm.verify_objects` when it was asked to delete
+    #: problems of this kind: whether the delete went through. ``None`` when nobody asked.
+    deleted: bool | None = None
+    #: Why the delete was refused, when it was.
+    delete_error: str = ""
 
     @staticmethod
     def from_json(document: Any) -> "ObjectProblem":

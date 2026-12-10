@@ -12,6 +12,10 @@ runs, or to one action of a euclid module. It is one or the other, never both an
 those are reached in entirely different ways, and a route that named both would leave which one wins
 up to the proxy.
 
+An upload route is the third kind, and goes nowhere: it is the endpoint itself, and writes the
+request body into a bucket - :meth:`EuclidEag.create_upload_route`. It is how something outside
+euclid hands over a file with nothing but HTTP, without an SDK and without a credential to ESM.
+
 Module routes are the way in for something outside euclid that needs euclid itself - a browser that
 has to log in before it can call anything. Without one, a front end would talk to the API gateway for
 the application and to euclid's own gateway for its credentials: two ports, two origins, and CORS
@@ -26,9 +30,11 @@ from __future__ import annotations
 from typing import Any, Iterable
 
 from ..dto.eag import ListListenersResult, Route
+from ..match import PREFIX, with_match
 from .base import ModuleClient
 
 __all__ = ["EuclidEag", "TARGET", "NO_AUTH", "EUCLID_AUTH", "BASIC_AUTH", "HTTP", "HTTPS",
+           "PROXY", "UPLOAD", "DEFAULT_UPLOAD_PART_SIZE",
            "MAX_ROUTE_TIMEOUT", "GATEWAY_DEFAULT_TIMEOUT"]
 
 TARGET = "eag"
@@ -51,6 +57,14 @@ EUCLID_AUTH = "EUCLID"
 #: browser, which prompts when it is answered with ``WWW-Authenticate``, and a script with nothing
 #: but curl.
 BASIC_AUTH = "BASIC"
+
+#: What a route does with a request: forward it to an application or module...
+PROXY = "PROXY"
+#: ...or write its body into a bucket.
+UPLOAD = "UPLOAD"
+
+#: How many bytes of an upload route's body go to ESM per part, unless the route says otherwise.
+DEFAULT_UPLOAD_PART_SIZE = 5 * 1024 * 1024
 
 #: What a listener speaks, as :class:`~euclid.dto.eag.Listener` reports it.
 HTTP = "http"
@@ -144,11 +158,59 @@ class EuclidEag(ModuleClient):
                                  authentication=authentication, active=active,
                                  namespace=namespace, region=region, timeout=timeout)
 
+    def create_upload_route(self, route_id: str, path: str, bucket_ern: str,
+                            authentication: str = EUCLID_AUTH, key_prefix: str = "",
+                            max_bytes: int = 0, part_size: int = DEFAULT_UPLOAD_PART_SIZE,
+                            content_types: Iterable[str] = (), methods: Iterable[str] = (),
+                            active: bool = True, namespace: str = "", region: str = "",
+                            timeout: int = GATEWAY_DEFAULT_TIMEOUT) -> Route:
+        """Publishes a path whose request bodies are written into a bucket, as objects.
+
+        No application or module behind it: the route is the endpoint. The body streams into ESM in
+        parts of ``part_size`` as it arrives, so a large upload is never held in memory whole.
+
+        :param bucket_ern: the bucket written to, which has to exist - refused with HTTP 404
+            otherwise, before anybody has sent a whole upload to a route with nowhere to put it.
+        :param authentication: :data:`EUCLID_AUTH` or :data:`BASIC_AUTH`. Never :data:`NO_AUTH`:
+            that would be a public write endpoint into somebody's bucket, and the server refuses it
+            rather than defaulting to it.
+        :param key_prefix: the prefix every key is confined to; empty for the whole bucket.
+        :param max_bytes: the largest body accepted, in bytes; 0 for no limit.
+        :param content_types: the content types accepted; none for any.
+        :raises ValueError: for :data:`NO_AUTH`, a part size that is not positive, a negative
+            ``max_bytes`` or a timeout out of range - each refused by the server too.
+        """
+        if authentication == NO_AUTH:
+            raise ValueError("an upload route must authenticate: use EUCLID_AUTH or BASIC_AUTH")
+        if part_size <= 0:
+            raise ValueError("part_size must be greater than zero")
+        if max_bytes < 0:
+            raise ValueError("max_bytes cannot be negative; 0 means no limit")
+        if not 0 <= timeout <= MAX_ROUTE_TIMEOUT:
+            raise ValueError(f"timeout must be between 0 and {MAX_ROUTE_TIMEOUT} seconds, "
+                             "0 being the gateway's default")
+        payload: dict[str, Any] = {
+            "routeId": route_id, "path": path, "type": UPLOAD, "bucket": bucket_ern,
+            "keyPrefix": key_prefix, "maxBytes": max_bytes, "partSize": part_size,
+            "contentTypes": list(content_types), "methods": list(methods),
+            "authentication": authentication, "active": active}
+        if namespace:
+            payload["namespace"] = namespace
+        if region:
+            payload["region"] = region
+        if timeout:
+            payload["timeout"] = timeout
+        return Route.from_json(self._call("create-route", payload))
+
     def update_route(self, route_id: str, path: str | None = None, application_id: str | None = None,
                      module_target: str | None = None, module_action: str | None = None,
                      methods: Iterable[str] | None = None, authentication: str | None = None,
                      active: bool | None = None, namespace: str | None = None,
-                     region: str | None = None, timeout: int | None = None) -> Route:
+                     region: str | None = None, timeout: int | None = None, *,
+                     type: str | None = None, bucket_ern: str | None = None,
+                     key_prefix: str | None = None, max_bytes: int | None = None,
+                     part_size: int | None = None,
+                     content_types: Iterable[str] | None = None) -> Route:
         """Changes a route that already exists. Only what this names changes.
 
         The distinction the server draws is between a field being sent and not being sent, rather
@@ -158,11 +220,74 @@ class EuclidEag(ModuleClient):
 
         ``timeout`` is sent even as zero, because there zero is the instruction to go back to the
         gateway's default rather than "nothing to say".
+
+        The keyword-only fields are an upload route's - see :meth:`create_upload_route`. ``type``
+        turns one kind of route into the other. The server judges the route the change produces
+        rather than each field on its own, so a route turned into an upload route has to end up
+        with a bucket and an authentication, and lose its application or module, in the same call.
         """
+        return Route.from_json(self._call("update-route", self._route_changes(
+            {"routeId": route_id}, path, application_id, module_target, module_action, methods,
+            authentication, active, namespace, region, timeout, type, bucket_ern, key_prefix,
+            max_bytes, part_size, content_types)))
+
+    def copy_route(self, route_id: str, new_route_id: str = "", path: str | None = None,
+                   application_id: str | None = None, module_target: str | None = None,
+                   module_action: str | None = None, methods: Iterable[str] | None = None,
+                   authentication: str | None = None, active: bool | None = None,
+                   namespace: str | None = None, region: str | None = None,
+                   timeout: int | None = None, *, type: str | None = None,
+                   bucket_ern: str | None = None, key_prefix: str | None = None,
+                   max_bytes: int | None = None, part_size: int | None = None,
+                   content_types: Iterable[str] | None = None) -> Route:
+        """A new route made from an existing one, with the fields named here changed.
+
+        For a route that differs from another in one or two settings - the same path for another
+        namespace, another method on the same backend - without restating the rest, and without the
+        copy mistyping one of them. The changes are applied exactly as :meth:`update_route` applies
+        them, and held to the same rules.
+
+        :param new_route_id: the copy's name. Empty keeps the source's, which works only together
+            with another ``namespace``: a route ID is unique within a namespace, so a copy into the
+            same one with the same name is refused with HTTP 409.
+        """
+        payload: dict[str, Any] = {"routeId": route_id}
+        if new_route_id:
+            payload["newRouteId"] = new_route_id
+        return Route.from_json(self._call("copy-route", self._route_changes(
+            payload, path, application_id, module_target, module_action, methods, authentication,
+            active, namespace, region, timeout, type, bucket_ern, key_prefix, max_bytes, part_size,
+            content_types)))
+
+    def rename_route(self, route_id: str, new_route_id: str) -> Route:
+        """Gives a route another name, and nothing else.
+
+        Path, backend, authentication, state and namespace stay as they are, and so does what the
+        gateway serves: the change is one write, so its next refresh sees the route under the new
+        name and never twice or not at all. The ERN moves with the name, since it is made from it.
+
+        Refused with HTTP 409 when the new name is taken, and when the route is declared by an
+        application's ``euclid/`` folder - EAP finds it there by name, so it is renamed there and
+        the application applied, rather than here.
+        """
+        if not new_route_id:
+            raise ValueError("new_route_id is required")
+        if new_route_id == route_id:
+            raise ValueError("new_route_id is the route's current name")
+        return Route.from_json(self._call("rename-route", {"routeId": route_id, "newRouteId": new_route_id}))
+
+    @staticmethod
+    def _route_changes(payload: dict[str, Any], path: str | None, application_id: str | None,
+                       module_target: str | None, module_action: str | None,
+                       methods: Iterable[str] | None, authentication: str | None,
+                       active: bool | None, namespace: str | None, region: str | None,
+                       timeout: int | None, type: str | None, bucket_ern: str | None,
+                       key_prefix: str | None, max_bytes: int | None, part_size: int | None,
+                       content_types: Iterable[str] | None) -> dict[str, Any]:
+        """The fields an update or a copy names, each sent only when it was given."""
         if timeout is not None and not 0 <= timeout <= MAX_ROUTE_TIMEOUT:
             raise ValueError(f"timeout must be between 0 and {MAX_ROUTE_TIMEOUT} seconds, "
                              "0 being the gateway's default")
-        payload: dict[str, Any] = {"routeId": route_id}
         if path is not None:
             payload["path"] = path
         if application_id is not None:
@@ -183,7 +308,19 @@ class EuclidEag(ModuleClient):
             payload["region"] = region
         if timeout is not None:
             payload["timeout"] = timeout
-        return Route.from_json(self._call("update-route", payload))
+        if type is not None:
+            payload["type"] = type
+        if bucket_ern is not None:
+            payload["bucket"] = bucket_ern
+        if key_prefix is not None:
+            payload["keyPrefix"] = key_prefix
+        if max_bytes is not None:
+            payload["maxBytes"] = max_bytes
+        if part_size is not None:
+            payload["partSize"] = part_size
+        if content_types is not None:
+            payload["contentTypes"] = list(content_types)
+        return payload
 
     def set_route_active(self, route_id: str, active: bool) -> Route:
         """Takes a route out of service, or puts it back, without changing anything else about it.
@@ -194,14 +331,19 @@ class EuclidEag(ModuleClient):
         """
         return self.update_route(route_id, active=active)
 
-    def list_routes(self, path_prefix: str = "") -> list[Route]:
+    def list_routes(self, path_prefix: str = "", match_type: str = PREFIX) -> list[Route]:
         """The routes whose path starts with a prefix - what somebody asking "what is published
         under ``/api``" wants. An empty prefix lists them all.
 
-        The prefix filters on the path rather than on the route ID, and is matched literally rather
-        than as a pattern, so ``/api/v1.0`` does not also match ``/api/v1X0``.
+        The text filters on the path rather than on the route ID, and is matched literally unless
+        ``match_type`` is :data:`~euclid.match.REGEX`, so ``/api/v1.0`` does not also match
+        ``/api/v1X0``.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
         """
-        routes = self._call("list-routes", {"prefix": path_prefix}).get("routes")
+        routes = self._call("list-routes", with_match({"prefix": path_prefix}, match_type)).get("routes")
         return [Route.from_json(route) for route in routes] if isinstance(routes, list) else []
 
     def get_route(self, route_id: str) -> Route:

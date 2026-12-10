@@ -128,6 +128,16 @@ class EuclidEmo(ModuleClient):
         Refused with HTTP 409 if a rule of that id already exists; the server also refuses a
         statistic, comparison or resolution it does not recognise rather than quietly defaulting
         one, since a rule that watches the wrong thing is worse than no rule.
+
+        A rule on a rate - a count per period - is judged on the periods with nothing in them too:
+        a rate writes no row when nothing happened, and that absence is a zero rather than silence.
+        So a rule on ``instance-restarts`` above 0 fires on the period with a restart and clears on
+        its own afterwards. That series is EAP's, labelled ``application`` with the application id,
+        and counts the instances that ended without being asked to - including one killed for its
+        memory and not started again. Silence on a gauge is still :data:`~euclid.dto.emo.NODATA`
+        once ``no_data_after_periods`` says so; ``database-replica-healthy`` and
+        ``database-replica-lag-seconds``, labelled ``member``, are gauges written that way, so a
+        member that drops out of the replica set entirely is noticed too.
         """
         return AlertRule.from_json(self._call("create-alert-rule",
                                               self._rule_payload(rule, creating=True)))
