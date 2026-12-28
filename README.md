@@ -1,5 +1,11 @@
 # euclid-pdk
 
+![Release](https://img.shields.io/github/v/release/jensvogt/euclid-pdk)
+![Downloads](https://img.shields.io/pepy/dt/euclid-pdk?label=downloads)
+![License](https://img.shields.io/github/license/jensvogt/euclid-pdk)
+![Language](https://img.shields.io/github/languages/top/jensvogt/euclid-pdk)
+![CI](https://img.shields.io/github/actions/workflow/status/jensvogt/euclid-pdk/python.yml)
+
 Python client library for the [euclid](https://github.com/jensvogt/euclid) server.
 
 It covers the three things everything else needs - the connection, request signing, and EAM,
