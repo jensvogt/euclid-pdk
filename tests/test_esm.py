@@ -19,7 +19,7 @@ from euclid.dto.esm import LifecycleRule
 from fake_storage import FakeStorage, bucket_ern
 from test_eam import prepared
 from euclid.dto import esm as esm_dto
-from euclid.match import CONTAINS, PREFIX
+from euclid.match import CONTAINS, PREFIX, REGEX
 
 BUCKET = bucket_ern("reports")
 
@@ -1070,3 +1070,38 @@ def test_counting_buckets_is_a_one_row_listing(gateway, esm):
 
     assert esm.count_buckets("rep", match_type=CONTAINS) == 17
     assert gateway.last().json()["pageSize"] == 1
+
+
+# -- by pattern -----------------------------------------------------------------------------------
+
+
+def test_deleting_no_keys_sends_nothing(gateway, esm):
+    """To the server, delete-objects without keys or a prefix is the whole bucket."""
+    assert esm.delete_objects(BUCKET, []).objects == 0
+    assert [r for r in gateway.requests if r.action == "delete-objects"] == []
+
+
+def test_deleting_what_matches_a_pattern_quietly(gateway, esm):
+    gateway.answer("esm", "delete-objects", {"ern": BUCKET, "async": True, "jobId": "j-1", "objects": 9},
+                   status=202)
+
+    result = esm.delete_objects_matching(BUCKET, r"\.part$", REGEX, background=True, notify=False)
+
+    assert gateway.last().json() == {"ern": BUCKET, "prefix": r"\.part$", "matchType": "regex",
+                                     "async": True, "notify": False}
+    assert (result.job_id, result.objects, result.background) == ("j-1", 9, True)
+
+
+def test_downloading_by_pattern_keeps_the_whole_key(gateway, esm, storage, tmp_path):
+    for key in ("a/1.xml", "b/c/1.xml"):
+        storage.objects[(BUCKET, key)] = key.encode()
+    gateway.answer("esm", "list-objects", {"total": 3, "objects": [
+        {"key": "a/1.xml"}, {"key": "b/c/1.xml"}, {"key": "/etc/1.xml"}]})
+
+    written = esm.download_bucket(BUCKET, tmp_path / "xml", r"\.xml$", match_type=REGEX)
+
+    listing = [r for r in gateway.requests if r.action == "list-objects"][-1].json()
+    assert (listing["prefix"], listing["matchType"]) == (r"\.xml$", "regex")
+    # Two matches of one name do not land on one file, and an absolute key lands nowhere.
+    assert sorted(written) == ["a/1.xml", "b/c/1.xml"]
+    assert (tmp_path / "xml" / "b" / "c" / "1.xml").read_bytes() == b"b/c/1.xml"

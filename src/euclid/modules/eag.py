@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
-from ..dto.eag import ListListenersResult, Route
+from ..dto.eag import AllowedSources, ListListenersResult, Route
 from ..match import PREFIX, with_match
 from .base import ModuleClient
 
@@ -86,7 +86,8 @@ class EuclidEag(ModuleClient):
                      module_target: str = "", module_action: str = "",
                      methods: Iterable[str] = (), authentication: str = NO_AUTH,
                      active: bool = True, namespace: str = "", region: str = "",
-                     timeout: int = GATEWAY_DEFAULT_TIMEOUT) -> Route:
+                     timeout: int = GATEWAY_DEFAULT_TIMEOUT,
+                     allowed_sources: str | Iterable[str] = ()) -> Route:
         """Publishes a path, and sends everything beneath it to an application or to a module.
 
         Refused with HTTP 409 if the route ID is taken, or if another route already answers for this
@@ -114,6 +115,10 @@ class EuclidEag(ModuleClient):
             always: a route published for one namespace should not act in another just because an
             administrator of the first happened to configure it.
         :param region: likewise, defaulting to the session's.
+        :param allowed_sources: the networks it may be called from - ``"10.0.0.0/8"``, or a single
+            address. None means anywhere. Checked before authentication, so a leaked credential is
+            useless from elsewhere, and against the connection's own address rather than an
+            ``X-Forwarded-For`` header: behind another proxy, that proxy is what has to be listed.
         :raises ValueError: if neither an application nor a module was named, or both were. The
             server refuses that too; this just says so before the round trip.
         """
@@ -141,12 +146,15 @@ class EuclidEag(ModuleClient):
             payload["region"] = region
         if timeout:
             payload["timeout"] = timeout
+        if sources := _sources(allowed_sources):
+            payload["allowedSources"] = sources
         return Route.from_json(self._call("create-route", payload))
 
     def create_module_route(self, route_id: str, path: str, module_target: str, module_action: str,
                             methods: Iterable[str] = (), authentication: str = NO_AUTH,
                             active: bool = True, namespace: str = "", region: str = "",
-                            timeout: int = GATEWAY_DEFAULT_TIMEOUT) -> Route:
+                            timeout: int = GATEWAY_DEFAULT_TIMEOUT,
+                            allowed_sources: str | Iterable[str] = ()) -> Route:
         """Publishes a path that reaches one action of a euclid module rather than an application.
 
         The same call as :meth:`create_route` with the module pair required rather than optional,
@@ -156,14 +164,16 @@ class EuclidEag(ModuleClient):
         return self.create_route(route_id, path, module_target=module_target,
                                  module_action=module_action, methods=methods,
                                  authentication=authentication, active=active,
-                                 namespace=namespace, region=region, timeout=timeout)
+                                 namespace=namespace, region=region, timeout=timeout,
+                                 allowed_sources=allowed_sources)
 
     def create_upload_route(self, route_id: str, path: str, bucket_ern: str,
                             authentication: str = EUCLID_AUTH, key_prefix: str = "",
                             max_bytes: int = 0, part_size: int = DEFAULT_UPLOAD_PART_SIZE,
                             content_types: Iterable[str] = (), methods: Iterable[str] = (),
                             active: bool = True, namespace: str = "", region: str = "",
-                            timeout: int = GATEWAY_DEFAULT_TIMEOUT) -> Route:
+                            timeout: int = GATEWAY_DEFAULT_TIMEOUT,
+                            allowed_sources: str | Iterable[str] = ()) -> Route:
         """Publishes a path whose request bodies are written into a bucket, as objects.
 
         No application or module behind it: the route is the endpoint. The body streams into ESM in
@@ -177,6 +187,7 @@ class EuclidEag(ModuleClient):
         :param key_prefix: the prefix every key is confined to; empty for the whole bucket.
         :param max_bytes: the largest body accepted, in bytes; 0 for no limit.
         :param content_types: the content types accepted; none for any.
+        :param allowed_sources: the networks it may be called from - see :meth:`create_route`.
         :raises ValueError: for :data:`NO_AUTH`, a part size that is not positive, a negative
             ``max_bytes`` or a timeout out of range - each refused by the server too.
         """
@@ -200,6 +211,8 @@ class EuclidEag(ModuleClient):
             payload["region"] = region
         if timeout:
             payload["timeout"] = timeout
+        if sources := _sources(allowed_sources):
+            payload["allowedSources"] = sources
         return Route.from_json(self._call("create-route", payload))
 
     def update_route(self, route_id: str, path: str | None = None, application_id: str | None = None,
@@ -210,7 +223,8 @@ class EuclidEag(ModuleClient):
                      type: str | None = None, bucket_ern: str | None = None,
                      key_prefix: str | None = None, max_bytes: int | None = None,
                      part_size: int | None = None,
-                     content_types: Iterable[str] | None = None) -> Route:
+                     content_types: Iterable[str] | None = None,
+                     allowed_sources: str | Iterable[str] | None = None) -> Route:
         """Changes a route that already exists. Only what this names changes.
 
         The distinction the server draws is between a field being sent and not being sent, rather
@@ -221,7 +235,10 @@ class EuclidEag(ModuleClient):
         ``timeout`` is sent even as zero, because there zero is the instruction to go back to the
         gateway's default rather than "nothing to say".
 
-        The keyword-only fields are an upload route's - see :meth:`create_upload_route`. ``type``
+        ``allowed_sources`` replaces the whole list, and an empty one opens the route to every
+        address - :meth:`add_allowed_sources` and :meth:`remove_allowed_sources` change part of it.
+
+        The other keyword-only fields are an upload route's - see :meth:`create_upload_route`. ``type``
         turns one kind of route into the other. The server judges the route the change produces
         rather than each field on its own, so a route turned into an upload route has to end up
         with a bucket and an authentication, and lose its application or module, in the same call.
@@ -229,7 +246,7 @@ class EuclidEag(ModuleClient):
         return Route.from_json(self._call("update-route", self._route_changes(
             {"routeId": route_id}, path, application_id, module_target, module_action, methods,
             authentication, active, namespace, region, timeout, type, bucket_ern, key_prefix,
-            max_bytes, part_size, content_types)))
+            max_bytes, part_size, content_types, allowed_sources)))
 
     def copy_route(self, route_id: str, new_route_id: str = "", path: str | None = None,
                    application_id: str | None = None, module_target: str | None = None,
@@ -239,7 +256,8 @@ class EuclidEag(ModuleClient):
                    timeout: int | None = None, *, type: str | None = None,
                    bucket_ern: str | None = None, key_prefix: str | None = None,
                    max_bytes: int | None = None, part_size: int | None = None,
-                   content_types: Iterable[str] | None = None) -> Route:
+                   content_types: Iterable[str] | None = None,
+                   allowed_sources: str | Iterable[str] | None = None) -> Route:
         """A new route made from an existing one, with the fields named here changed.
 
         For a route that differs from another in one or two settings - the same path for another
@@ -257,7 +275,7 @@ class EuclidEag(ModuleClient):
         return Route.from_json(self._call("copy-route", self._route_changes(
             payload, path, application_id, module_target, module_action, methods, authentication,
             active, namespace, region, timeout, type, bucket_ern, key_prefix, max_bytes, part_size,
-            content_types)))
+            content_types, allowed_sources)))
 
     def rename_route(self, route_id: str, new_route_id: str) -> Route:
         """Gives a route another name, and nothing else.
@@ -283,7 +301,8 @@ class EuclidEag(ModuleClient):
                        active: bool | None, namespace: str | None, region: str | None,
                        timeout: int | None, type: str | None, bucket_ern: str | None,
                        key_prefix: str | None, max_bytes: int | None, part_size: int | None,
-                       content_types: Iterable[str] | None) -> dict[str, Any]:
+                       content_types: Iterable[str] | None,
+                       allowed_sources: str | Iterable[str] | None) -> dict[str, Any]:
         """The fields an update or a copy names, each sent only when it was given."""
         if timeout is not None and not 0 <= timeout <= MAX_ROUTE_TIMEOUT:
             raise ValueError(f"timeout must be between 0 and {MAX_ROUTE_TIMEOUT} seconds, "
@@ -320,6 +339,8 @@ class EuclidEag(ModuleClient):
             payload["partSize"] = part_size
         if content_types is not None:
             payload["contentTypes"] = list(content_types)
+        if allowed_sources is not None:
+            payload["allowedSources"] = _sources(allowed_sources)
         return payload
 
     def set_route_active(self, route_id: str, active: bool) -> Route:
@@ -332,19 +353,24 @@ class EuclidEag(ModuleClient):
         return self.update_route(route_id, active=active)
 
     def list_routes(self, path_prefix: str = "", match_type: str = PREFIX) -> list[Route]:
-        """The routes whose path starts with a prefix - what somebody asking "what is published
-        under ``/api``" wants. An empty prefix lists them all.
+        """The routes whose *route ID* starts with a prefix. An empty prefix lists them all.
 
-        The text filters on the path rather than on the route ID, and is matched literally unless
-        ``match_type`` is :data:`~euclid.match.REGEX`, so ``/api/v1.0`` does not also match
-        ``/api/v1X0``.
-
-        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+        :param path_prefix: the text route IDs are matched against. Not the path, whatever the
+            name says: the server matched paths once and no longer does, and the parameter keeps
+            its name for the callers that pass it by keyword.
+        :param match_type: how it is matched - :data:`~euclid.match.PREFIX`,
             :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
             :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
         """
         routes = self._call("list-routes", with_match({"prefix": path_prefix}, match_type)).get("routes")
         return [Route.from_json(route) for route in routes] if isinstance(routes, list) else []
+
+    def count_routes(self, prefix: str = "", match_type: str = PREFIX) -> int:
+        """How many routes :meth:`list_routes` would answer with, without sending them.
+
+        :param match_type: how ``prefix`` is matched - see :meth:`list_routes`.
+        """
+        return self._number("get-route-count", with_match({"prefix": prefix}, match_type), "count")
 
     def get_route(self, route_id: str) -> Route:
         """One route, by its ID."""
@@ -357,6 +383,37 @@ class EuclidEag(ModuleClient):
         :meth:`set_route_active`, which leaves the route as it was so it returns exactly the same.
         """
         self._call("delete-route", {"routeId": route_id})
+
+    # -- allowed sources ---------------------------------------------------------------------
+
+    def list_allowed_sources(self, route_id: str) -> AllowedSources:
+        """The networks a route may be called from. An empty list is a route open to everybody."""
+        return AllowedSources.from_json(self._call("list-allowed-sources", {"routeId": route_id}))
+
+    def add_allowed_sources(self, route_id: str, sources: str | Iterable[str]) -> AllowedSources:
+        """Lets further networks call a route, leaving the ones it lists alone.
+
+        **The first one added to an open route closes it to every other address.** One already
+        listed is not an error, and is left out of the result's ``added``. An entry that is not an
+        address or a CIDR range is refused with HTTP 400, and nothing is added.
+
+        :param sources: one address or range, or several.
+        :raises ValueError: if none is named.
+        """
+        return AllowedSources.from_json(self._call("add-allowed-source", {
+            "routeId": route_id, "sources": _named_sources(sources)}))
+
+    def remove_allowed_sources(self, route_id: str, sources: str | Iterable[str],
+                               open_route: bool = False) -> AllowedSources:
+        """Stops networks calling a route: all of those named, or none if one is not listed, which
+        is refused with HTTP 404.
+
+        :param open_route: allows the last one to be removed. That opens the route to every
+            address rather than closing it, so without this it is refused with HTTP 409.
+        :raises ValueError: if none is named.
+        """
+        return AllowedSources.from_json(self._call("remove-allowed-source", {
+            "routeId": route_id, "sources": _named_sources(sources), "open": open_route}))
 
     # -- listeners ---------------------------------------------------------------------------
 
@@ -377,3 +434,15 @@ class EuclidEag(ModuleClient):
         """EAG's own metrics, as the server collects them. Returned unparsed - the shape belongs to
         the monitoring module rather than to EAG."""
         return self._call("get-metrics")
+
+
+def _sources(sources: str | Iterable[str]) -> list[str]:
+    """One network or several, as a list. A lone string is one network, not its characters."""
+    return [sources] if isinstance(sources, str) else list(sources)
+
+
+def _named_sources(sources: str | Iterable[str]) -> list[str]:
+    named = [source for source in _sources(sources) if source]
+    if not named:
+        raise ValueError("name at least one address or CIDR range")
+    return named

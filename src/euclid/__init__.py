@@ -30,7 +30,8 @@ name service), each reached from the session the login returns::
     session.ead().list_events(module="esm", command="delete-bucket")
     session.eds().put_record("example.com", "www", "A", ["10.0.0.1"])
 
-Every command ``euclid-cli`` has is wrapped here. EMM and EMD are deliberately not - no role can
+Every command ``euclid-cli`` has is wrapped here, except ``eap logs``, which needs a WebSocket
+client that the standard library does not have. EMM and EMD are deliberately not - no role can
 name their actions, so both are an installation administrator's rather than an application's.
 Each client's ``call(action, payload)`` reaches an action this SDK does not name, and
 :class:`euclid.modules.ModuleClient` is what a module of one's own is built on.

@@ -139,8 +139,8 @@ def test_listing_getting_and_deleting_routes(gateway, eag):
     gateway.answer("eag", "get-route", ROUTE)
     gateway.answer("eag", "delete-route", {})
 
-    routes = eag.list_routes("/api")
-    assert gateway.last().json() == {"prefix": "/api"}
+    routes = eag.list_routes("or")
+    assert gateway.last().json() == {"prefix": "or"}
     assert [route.route_id for route in routes] == ["orders", "login"]
     assert [route.is_module_route for route in routes] == [False, True]
 
@@ -394,3 +394,88 @@ def test_renaming_a_route(gateway, eag):
 def test_a_rename_to_the_same_name_is_refused_here(gateway, eag):
     with pytest.raises(ValueError, match="current name"):
         eag.rename_route("orders", "orders")
+
+
+# -- allowed sources ------------------------------------------------------------------------------
+
+
+def test_a_route_can_be_restricted_to_networks(gateway, eag):
+    gateway.answer("eag", "create-route", dict(ROUTE, allowedSources=["10.0.0.0/8"]))
+
+    route = eag.create_route("orders", "/api/orders", "order-service", allowed_sources=["10.0.0.0/8"])
+
+    assert gateway.last().json()["allowedSources"] == ["10.0.0.0/8"]
+    assert route.allowed_sources == ["10.0.0.0/8"] and route.is_restricted
+
+    # Not named, not sent: an older server is not handed a field it does not know.
+    eag.create_module_route("login", "/login", "eam", "login")
+    assert "allowedSources" not in gateway.last().json()
+
+
+@pytest.mark.parametrize("create", [
+    lambda e: e.create_module_route("r", "/r", "eam", "login", allowed_sources="10.0.0.1"),
+    lambda e: e.create_upload_route("r", "/r", "ern:b", allowed_sources="10.0.0.1")])
+def test_a_lone_source_is_one_network_and_not_its_characters(gateway, eag, create):
+    gateway.answer("eag", "create-route", ROUTE)
+
+    create(eag)
+
+    assert gateway.last().json()["allowedSources"] == ["10.0.0.1"]
+
+
+def test_an_empty_list_on_an_update_opens_the_route(gateway, eag):
+    gateway.answer("eag", "update-route", ROUTE)
+    gateway.answer("eag", "copy-route", ROUTE)
+
+    assert not eag.update_route("orders", allowed_sources=[]).is_restricted
+    assert gateway.last().json() == {"routeId": "orders", "allowedSources": []}
+
+    eag.copy_route("orders", "copy", allowed_sources=["10.0.0.0/8"])
+    assert gateway.last().json() == {"routeId": "orders", "newRouteId": "copy",
+                                     "allowedSources": ["10.0.0.0/8"]}
+
+
+def test_changing_part_of_the_allowed_sources(gateway, eag):
+    gateway.answer("eag", "list-allowed-sources", {"routeId": "orders", "allowedSources": [],
+                                                   "count": 0, "restricted": False})
+    gateway.answer("eag", "add-allowed-source", {
+        "routeId": "orders", "allowedSources": ["10.0.0.1/32"], "count": 1, "restricted": True,
+        "added": ["10.0.0.1/32"]})
+    gateway.answer("eag", "remove-allowed-source", {
+        "routeId": "orders", "allowedSources": [], "count": 0, "restricted": False,
+        "removed": ["10.0.0.1/32"]})
+
+    assert not eag.list_allowed_sources("orders").restricted
+    assert gateway.last().json() == {"routeId": "orders"}
+
+    added = eag.add_allowed_sources("orders", "10.0.0.1")
+    assert gateway.last().json() == {"routeId": "orders", "sources": ["10.0.0.1"]}
+    assert (added.restricted, added.count, added.added) == (True, 1, ["10.0.0.1/32"])
+
+    removed = eag.remove_allowed_sources("orders", ["10.0.0.1/32"], open_route=True)
+    assert gateway.last().json() == {"routeId": "orders", "sources": ["10.0.0.1/32"], "open": True}
+    assert removed.removed == ["10.0.0.1/32"] and not removed.restricted
+
+
+def test_removing_the_last_source_has_to_be_asked_for(gateway, eag):
+    gateway.answer("eag", "remove-allowed-source", {"error": "would open route"}, status=409)
+
+    with pytest.raises(EuclidServiceError) as refused:
+        eag.remove_allowed_sources("orders", "10.0.0.0/8")
+
+    assert refused.value.status == 409
+    assert gateway.last().json()["open"] is False
+
+
+def test_naming_no_source_is_refused_here(eag):
+    with pytest.raises(ValueError, match="at least one"):
+        eag.add_allowed_sources("orders", [])
+    with pytest.raises(ValueError, match="at least one"):
+        eag.remove_allowed_sources("orders", "")
+
+
+def test_counting_routes(gateway, eag):
+    gateway.answer("eag", "get-route-count", {"prefix": "or", "matchType": "prefix", "count": 7})
+
+    assert eag.count_routes("or") == 7
+    assert gateway.last().json() == {"prefix": "or"}

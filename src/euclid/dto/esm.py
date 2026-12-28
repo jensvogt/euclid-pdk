@@ -454,11 +454,14 @@ class DeleteObjectsResult:
     asked: int = 0
     objects: int = 0
     background: bool = False
+    #: The background job doing the work, when objects were named by a pattern rather than by key.
+    job_id: str = ""
 
     @staticmethod
     def from_json(document: Any) -> "DeleteObjectsResult":
         return DeleteObjectsResult(_json.text(document, "ern"), _json.number(document, "asked"),
-                                   _json.number(document, "objects"), _json.flag(document, "async"))
+                                   _json.number(document, "objects"), _json.flag(document, "async"),
+                                   _json.text(document, "jobId"))
 
 
 @dataclass

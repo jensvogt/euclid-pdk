@@ -116,8 +116,8 @@ def walk(eag, route_id: str) -> None:
         print(f"  {listed.path:<40} {methods:<20} -> {where:<24} "
               f"{listed.authentication:<7} {'' if listed.active else '(inactive)'}")
 
-    under = eag.list_routes(f"/{route_id}")
-    print(f"\npublished under /{route_id}: {[r.path for r in under]}")
+    named = eag.list_routes(route_id)
+    print(f"\nroutes named {route_id}*: {[r.path for r in named]}")
 
 
 if __name__ == "__main__":

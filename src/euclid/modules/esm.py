@@ -42,7 +42,7 @@ from ..dto.esm import (AbortUploadResult, Bucket, BucketEvent, BucketLifecycleRe
                        TouchObjectResult, VerifyObjectsResult)
 from ..exceptions import EuclidServiceError
 from ..http.client import Response
-from ..match import PREFIX, with_match
+from ..match import PREFIX, with_bulk_match, with_match
 from .base import ModuleClient
 from .eam import EuclidSession
 
@@ -322,7 +322,8 @@ class EuclidEsm(ModuleClient):
         return SetBucketPriorityResult.from_json(self._call("set-bucket-priority", {
             "ern": ern, "priority": priority}))
 
-    def purge_bucket(self, ern: str, prefix: str = "", background: bool = False) -> PurgeBucketResult:
+    def purge_bucket(self, ern: str, prefix: str = "", background: bool = False,
+                     match_type: str = PREFIX) -> PurgeBucketResult:
         """Deletes a bucket's objects, leaving the bucket itself in place.
 
         A prefix narrows it to the keys that start with that; an empty one purges everything.
@@ -335,9 +336,14 @@ class EuclidEsm(ModuleClient):
         Written down is the point: the job survives the instance that took it on being stopped -
         which the autoscaler does to an instance it sees no requests on - and another picks it up
         and carries on from where it got to.
+
+        :param match_type: how ``prefix`` is matched against the key - see :mod:`euclid.match`. An
+            older server ignores this and reads the text as a prefix.
+        :raises ValueError: for a match type other than :data:`~euclid.match.PREFIX` with no text,
+            rather than taking a pattern that went missing for the whole bucket.
         """
-        return PurgeBucketResult.from_json(self._call("purge-bucket", {
-            "ern": ern, "prefix": prefix, "async": background}))
+        return PurgeBucketResult.from_json(self._call("purge-bucket", with_bulk_match({
+            "ern": ern, "prefix": prefix, "async": background}, match_type)))
 
     def enable_encryption(self, bucket_ern: str, key_id: str = "") -> EnableEncryptionResult:
         """Encrypts every object written to this bucket from now on, under an EKM key.
@@ -718,15 +724,45 @@ class EuclidEsm(ModuleClient):
         """Deletes several named objects from a bucket in one call.
 
         A key that names no object is not an error, so the result reports both how many keys were
-        asked for and how many objects went. Deleting everything under a prefix is
-        :meth:`purge_bucket` rather than a variant of this - the server refuses keys and a prefix in
-        the same request, since answering both would delete more than either.
+        asked for and how many objects went. Deleting by prefix or pattern is
+        :meth:`delete_objects_matching` or :meth:`purge_bucket` rather than a variant of this - the
+        server refuses keys and a prefix in the same request, since answering both would delete
+        more than either.
+
+        No keys deletes nothing and sends nothing: to the server, a request naming no keys means
+        the whole bucket.
 
         ``background`` has the server answer as soon as it has taken the work on rather than when it
         has finished, in which case the count is what it took on.
         """
+        named = list(keys)
+        if not named:
+            return DeleteObjectsResult(bucket_ern)
         return DeleteObjectsResult.from_json(self._call("delete-objects", {
-            "ern": bucket_ern, "keys": list(keys), "async": background}))
+            "ern": bucket_ern, "keys": named, "async": background}))
+
+    def delete_objects_matching(self, bucket_ern: str, prefix: str, match_type: str = PREFIX,
+                                background: bool = False, notify: bool = True) -> DeleteObjectsResult:
+        """Deletes every object whose key matches.
+
+        What :meth:`purge_bucket` does, with two differences: it can be done without announcing the
+        deletions, and it never means the whole bucket.
+
+        :param prefix: the text to match, which may not be empty.
+        :param match_type: how it is matched against the key - see :mod:`euclid.match`. An older
+            server ignores this and reads the text as a prefix.
+        :param background: has the server answer once it has written the work down, in which case
+            ``objects`` is how many matched then and ``job_id`` names the job.
+        :param notify: whether listeners hear of each deletion.
+        :raises ValueError: if ``prefix`` is empty.
+        """
+        if not prefix:
+            raise ValueError("prefix is required; purge_bucket is what empties a whole bucket")
+        payload: dict[str, Any] = {"ern": bucket_ern, "prefix": prefix, "async": background}
+        if not notify:
+            payload["notify"] = False
+        return DeleteObjectsResult.from_json(
+            self._call("delete-objects", with_bulk_match(payload, match_type)))
 
     def copy_object(self, source_bucket_ern: str, source_key: str, target_bucket_ern: str,
                     target_key: str) -> EsmObject:
@@ -756,7 +792,8 @@ class EuclidEsm(ModuleClient):
         return EsmObject.from_json(self._call("rename-object", {
             "bucketErn": bucket_ern, "key": key, "newKey": new_key}))
 
-    def touch_object(self, bucket_ern: str, prefix: str = "", background: bool = False) -> TouchObjectResult:
+    def touch_object(self, bucket_ern: str, prefix: str = "", background: bool = False,
+                     match_type: str = PREFIX) -> TouchObjectResult:
         """Re-announces objects already in a bucket, so a listener that missed their creation events
         hears about them now.
 
@@ -767,9 +804,12 @@ class EuclidEsm(ModuleClient):
 
         ``background`` is what a bucket of any size wants: the announcement is per object, and
         holding a request open for all of them is a request that times out.
+
+        :param match_type: how ``prefix`` is matched against the key - see :mod:`euclid.match`.
+        :raises ValueError: for a match type other than :data:`~euclid.match.PREFIX` with no text.
         """
-        return TouchObjectResult.from_json(self._call("touch-object", {
-            "ern": bucket_ern, "prefix": prefix, "async": background}))
+        return TouchObjectResult.from_json(self._call("touch-object", with_bulk_match({
+            "ern": bucket_ern, "prefix": prefix, "async": background}, match_type)))
 
     def _transfer_object(self, action: str, source_bucket_ern: str, source_key: str,
                          target_bucket_ern: str, target_key: str) -> EsmObject:
@@ -990,7 +1030,7 @@ class EuclidEsm(ModuleClient):
     def download_bucket(self, bucket_ern: str, directory: str | Path, prefix: str = "",
                         recursive: bool = False, part_size: int = DEFAULT_PART_SIZE,
                         concurrency: int = DEFAULT_CONCURRENCY,
-                        page_size: int = 100) -> dict[str, int]:
+                        page_size: int = 100, match_type: str = PREFIX) -> dict[str, int]:
         """Downloads a bucket's objects to a local directory, one file per object.
 
         Each local path is ``directory`` followed by the object's key with ``prefix`` taken off, so
@@ -1004,10 +1044,15 @@ class EuclidEsm(ModuleClient):
         The listing is paged through rather than asked for in one go, since a bucket may hold more
         objects than fit in one answer. Returns the bytes written per key.
 
-        A key that would land outside ``directory`` - one containing ``..`` - is skipped rather
-        than written: the keys come from the server, and a download should not be able to write
-        anywhere the caller did not name.
+        With another ``match_type`` every match comes down however deeply nested, each to its
+        *whole* key under ``directory``: there is no prefix to take off, and two matches in
+        different places must not land on one file. See :mod:`euclid.match`.
+
+        A key that would land outside ``directory`` - an absolute one, or one containing ``..`` -
+        is skipped rather than written: the keys come from the server, and a download should not be
+        able to write anywhere the caller did not name.
         """
+        whole_key = match_type != PREFIX
         root = Path(directory)
         root.mkdir(parents=True, exist_ok=True)
 
@@ -1015,17 +1060,17 @@ class EuclidEsm(ModuleClient):
         page_index = 0
         while True:
             page = self.list_objects(bucket_ern, prefix=prefix, page_size=page_size,
-                                     page_index=page_index)
+                                     page_index=page_index, match_type=match_type)
             if not page.objects:
                 break
             for stored in page.objects:
                 key = stored.key
-                relative = key[len(prefix):]
+                relative = key if whole_key else key[len(prefix):]
                 if not relative or key.endswith("/"):
                     continue
-                if not recursive and "/" in relative:
+                if not recursive and not whole_key and "/" in relative:
                     continue
-                if ".." in Path(relative).parts:
+                if Path(relative).is_absolute() or ".." in Path(relative).parts:
                     continue
                 written[key] = self.download_file(bucket_ern, key, root / relative,
                                                   part_size, concurrency)
