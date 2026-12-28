@@ -27,7 +27,7 @@ from __future__ import annotations
 from typing import Any, Iterable, Mapping
 
 from ..dto.eap import (Application, EgressSite, EgressSiteRemoved, EgressSitesResult,
-                       InfrastructureResult,
+                       InfrastructureResult, JobRunsResult,
                        ListNodesResult, LogLevelResult, Node, NodeStateResult, Platform,
                        RebalanceResult, RestartResult)
 from ..match import PREFIX, with_match
@@ -415,20 +415,46 @@ class EuclidEap(ModuleClient):
         return InfrastructureResult.from_json(
             self._call("apply-infrastructure", _pruning({"applicationId": application_id}, prune)))
 
-    def list_applications(self, prefix: str = "", match_type: str = PREFIX) -> list[Application]:
+    def list_applications(self, prefix: str = "", match_type: str = PREFIX,
+                          type: str = "") -> list[Application]:
         """The applications whose ID matches; an empty ``prefix`` lists them all.
 
         :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
             :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
             :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
+        :param type: only :data:`PROCESS` or only :data:`JOB` applications; empty for both.
         """
-        applications = self._call("list-applications",
-                                  with_match({"prefix": prefix}, match_type)).get("applications")
+        payload = with_match({"prefix": prefix}, match_type)
+        if type:
+            payload["type"] = type
+        applications = self._call("list-applications", payload).get("applications")
         return [Application.from_json(a) for a in applications] if isinstance(applications, list) else []
 
     def get_application(self, application_id: str) -> Application:
         """One application, by its ID, with the instances that are answering for it."""
         return self._application("get-application", {"applicationId": application_id})
+
+    def list_job_runs(self, application_id: str, page_size: int = 50, page_index: int = 0) -> JobRunsResult:
+        """When a job ran, how long it took and how it ended, newest first.
+
+        Runs are kept for the installation's retention period, 90 days unless configured
+        otherwise, and go with the application when it is deleted.
+
+        :param page_size: runs per page; 0 for every one on record.
+        """
+        return JobRunsResult.from_json(self._call("list-job-runs", {
+            "applicationId": application_id, "pageSize": page_size, "pageIndex": page_index}))
+
+    def delete_job_run(self, application_id: str, run_id: str) -> None:
+        """Removes one run from a job's history. One still running is refused with HTTP 409.
+
+        :param run_id: the run's own :attr:`~euclid.dto.eap.JobRun.run_id`, not its instance's.
+        """
+        self._call("delete-job-run", {"applicationId": application_id, "runId": run_id})
+
+    def clear_job_history(self, application_id: str) -> int:
+        """Removes every run of a job that has ended, and says how many. One still running stays."""
+        return self._number("clear-job-history", {"applicationId": application_id}, "removed")
 
     def plan_infrastructure(self, application_id: str, declaration: Mapping[str, Any] | None = None,
                             prune: bool = True) -> InfrastructureResult:

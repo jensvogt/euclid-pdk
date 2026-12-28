@@ -852,3 +852,16 @@ def test_a_group_copy_is_named_not_given_an_ern(gateway):
     with Euclid.for_server(gateway.base_url).login("jens", "secret") as session:
         with pytest.raises(ValueError, match="not an ERN"):
             session.copy_user_group("ops", "ern:eam:group/ops-2")
+
+
+def test_a_namespace_is_read_by_name_or_by_ern(gateway):
+    prepared(gateway)
+    gateway.answer("eam", "get-namespace", {"namespace": {"accountId": "111", "name": "prod"}})
+
+    with Euclid.for_server(gateway.base_url).login("jens", "secret") as session:
+        assert session.get_namespace("111", "prod").name == "prod"
+        assert gateway.last().json() == {"accountId": "111", "name": "prod"}
+
+        # Never both: the server reads the name first, and the ERN carries the account itself.
+        session.get_namespace("111", "ern:eam:eu-central-1:111::namespace:prod")
+        assert gateway.last().json() == {"ern": "ern:eam:eu-central-1:111::namespace:prod"}

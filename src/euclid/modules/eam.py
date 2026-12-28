@@ -640,6 +640,19 @@ class EuclidSession:
         return Namespace.from_json(self._call("create-namespace", {
             "accountId": account_id, "name": name, "description": description}).get("namespace"))
 
+    def get_namespace(self, account_id: str, name_or_ern: str) -> Namespace:
+        """One namespace, by its name within an account or by its ERN.
+
+        A name is unique only within its account, so it takes both; a value starting with ``ern:``
+        carries the account itself, and ``account_id`` is then not used.
+
+        One this user may not work in is refused with HTTP 404 exactly like one that does not
+        exist, so asking does not reveal which namespaces an account has.
+        """
+        payload = ({"ern": name_or_ern} if name_or_ern.startswith("ern:")
+                   else {"accountId": account_id, "name": name_or_ern})
+        return Namespace.from_json(self._call("get-namespace", payload).get("namespace"))
+
     def list_namespaces(self, account_id: str, prefix: str = "", page_size: int = 10, page_index: int = 0,
                         sort_column: str = "name", sort_direction: str = "asc",
                         match_type: str = PREFIX) -> ListNamespacesResult:

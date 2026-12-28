@@ -23,6 +23,7 @@ LISTS = [
     ("eam", "list-roles", lambda s, m: s.list_roles("ad", match_type=m), "prefix"),
     ("eap", "list-applications", lambda s, m: s.eap().list_applications("ad", match_type=m), "prefix"),
     ("eag", "list-routes", lambda s, m: s.eag().list_routes("ad", match_type=m), "prefix"),
+    ("eag", "get-route-count", lambda s, m: s.eag().count_routes("ad", match_type=m), "prefix"),
     ("ekm", "list-keys", lambda s, m: s.ekm().list_keys("ad", match_type=m), "prefix"),
     ("ekm", "list-certificates", lambda s, m: s.ekm().list_certificates("ad", match_type=m), "prefix"),
     ("ekv", "list-tables", lambda s, m: s.ekv().list_tables("ad", match_type=m), "prefix"),
@@ -32,6 +33,9 @@ LISTS = [
     ("esm", "list-buckets", lambda s, m: s.esm().list_buckets("ad", match_type=m), "prefix"),
     ("esm", "list-objects", lambda s, m: s.esm().list_objects("ern:b", "ad", match_type=m), "prefix"),
     ("esm", "count-objects", lambda s, m: s.esm().count_objects("ern:b", "ad", match_type=m), "prefix"),
+    ("esm", "purge-bucket", lambda s, m: s.esm().purge_bucket("ern:b", "ad", match_type=m), "prefix"),
+    ("esm", "delete-objects", lambda s, m: s.esm().delete_objects_matching("ern:b", "ad", match_type=m), "prefix"),
+    ("esm", "touch-object", lambda s, m: s.esm().touch_object("ern:b", "ad", match_type=m), "prefix"),
     ("ess", "list-secrets", lambda s, m: s.ess().list_secrets("ad", match_type=m), "prefix"),
     ("ets", "list-servers", lambda s, m: s.ets().list_servers("ad", match_type=m), "prefix"),
 ]
@@ -78,5 +82,18 @@ def test_an_unknown_match_type_is_refused_before_the_round_trip(gateway, session
 
     with pytest.raises(ValueError, match="match_type must be one of"):
         session.eqs().list_queues("orders", match_type="Regex")
+
+    assert len(gateway.requests) == before
+
+
+@pytest.mark.parametrize("match_type", [REGEX, CONTAINS, ENDS_WITH])
+@pytest.mark.parametrize("call", [lambda e, m: e.purge_bucket("ern:b", match_type=m),
+                                  lambda e, m: e.touch_object("ern:b", match_type=m),
+                                  lambda e, m: e.delete_objects_matching("ern:b", "", match_type=m)])
+def test_a_pattern_that_went_missing_is_not_the_whole_bucket(gateway, session, call, match_type):
+    before = len(gateway.requests)
+
+    with pytest.raises(ValueError):
+        call(session.esm(), match_type)
 
     assert len(gateway.requests) == before

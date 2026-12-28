@@ -19,6 +19,7 @@ __all__ = [
     "Message",
     "MessageAttribute",
     "Subscription",
+    "Email",
     "CreateTopicResult",
     "ListTopicsResult",
     "MessagesResult",
@@ -114,21 +115,59 @@ class MessageAttribute:
 
 @dataclass
 class Subscription:
-    """A standing instruction to deliver a topic's messages onward to a queue."""
+    """A standing instruction to deliver a topic's messages onward - to a queue, a bucket or an
+    email address, as ``type`` says."""
 
     ern: str = ""
     source_ern: str = ""
     type: str = ""
+    #: Where messages go: a queue's or a bucket's ERN, or an email address.
     target_ern: str = ""
     created: str = ""
     modified: str = ""
+    #: ``ACTIVE``, or ``INACTIVE`` while nothing is delivered. Empty from a server that predates it.
+    status: str = ""
+    #: The expressions a message's attributes have to match; empty when everything is delivered.
+    filter: dict[str, str] = field(default_factory=dict)
 
     @staticmethod
     def from_json(document: Any) -> "Subscription":
         return Subscription(
             _json.text(document, "ern"), _json.text(document, "sourceErn"), _json.text(document, "type"),
             _json.text(document, "targetErn"), _json.text(document, "created"),
-            _json.text(document, "modified"))
+            _json.text(document, "modified"), _json.text(document, "status"),
+            _json.string_map(document, "filter"))
+
+
+@dataclass
+class Email:
+    """An email a topic's subscriptions have not delivered. One that was sent is no longer kept."""
+
+    email_id: str = ""
+    message_id: str = ""
+    subscription_ern: str = ""
+    recipient: str = ""
+    subject: str = ""
+    #: ``PENDING``, ``SENDING`` or ``FAILED``.
+    status: str = ""
+    attempts: int = 0
+    #: Why the last attempt failed; empty before the first.
+    last_error: str = ""
+    created: str = ""
+    #: When it is tried next. Only a pending one has a next attempt.
+    next_attempt_at: str = ""
+    #: When the record itself is removed, if it is going to be.
+    expire_at: str = ""
+
+    @staticmethod
+    def from_json(document: Any) -> "Email":
+        return Email(
+            _json.text(document, "emailId"), _json.text(document, "messageId"),
+            _json.text(document, "subscriptionErn"), _json.text(document, "recipient"),
+            _json.text(document, "subject"), _json.text(document, "status"),
+            _json.number(document, "attempts"), _json.text(document, "lastError"),
+            _json.text(document, "created"), _json.text(document, "nextAttemptAt"),
+            _json.text(document, "expireAt"))
 
 
 # -- what the actions answer with ------------------------------------------------------------------
@@ -348,14 +387,22 @@ class TopicDeleteAfterDeliveryResult:
 
 @dataclass
 class SubscribeResult:
-    """A new subscription. ``ern`` is the subscription's own - what ``unsubscribe`` takes."""
+    """A subscription as it now stands. ``ern`` is the subscription's own - what ``unsubscribe``
+    takes.
+
+    ``status`` and ``filter`` are worth reading when subscribing again: both are kept from before,
+    so ``INACTIVE`` here means nothing is delivered until it is activated.
+    """
 
     ern: str = ""
     source_ern: str = ""
     type: str = ""
     target_ern: str = ""
+    status: str = ""
+    filter: dict[str, str] = field(default_factory=dict)
 
     @staticmethod
     def from_json(document: Any) -> "SubscribeResult":
         return SubscribeResult(_json.text(document, "ern"), _json.text(document, "sourceErn"),
-                               _json.text(document, "type"), _json.text(document, "targetErn"))
+                               _json.text(document, "type"), _json.text(document, "targetErn"),
+                               _json.text(document, "status"), _json.string_map(document, "filter"))

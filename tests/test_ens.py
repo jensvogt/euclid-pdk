@@ -476,3 +476,53 @@ def test_counting_topics_is_a_one_row_listing(gateway, ens):
     assert ens.count_topics("^order", match_type=REGEX) == 4
     sent = gateway.last().json()
     assert (sent["pageSize"], sent["matchType"]) == (1, "regex")
+
+
+SUBSCRIPTION = "ern:ens:subscription/1"
+
+
+@pytest.mark.parametrize("target, target_type, wire", [
+    ("ern:esm:eu-central-1:0:dev:bucket:archive", ens_module.BUCKET, "ESM"),
+    ("ops@example.com", ens_module.EMAIL, "EMAIL")])
+def test_a_topic_delivers_to_more_than_queues(gateway, ens, target, target_type, wire):
+    gateway.answer("ens", "subscribe", {"ern": SUBSCRIPTION, "sourceErn": TOPIC, "type": wire,
+                                        "targetErn": target, "status": "ACTIVE",
+                                        "filter": {"kind": "order|refund"}})
+
+    created = ens.subscribe(TOPIC, target, target_type, filter={"kind": "order|refund"})
+
+    assert gateway.last().json() == {"sourceErn": TOPIC, "type": wire, "targetErn": target,
+                                     "filter": {"kind": "order|refund"}}
+    assert (created.status, created.filter) == ("ACTIVE", {"kind": "order|refund"})
+
+
+def test_pausing_one_subscription(gateway, ens):
+    gateway.answer("ens", "set-subscription-status", {"ern": SUBSCRIPTION, "status": "INACTIVE"})
+
+    assert ens.set_subscription_status(SUBSCRIPTION, ens_module.INACTIVE).status == ens_module.INACTIVE
+    assert gateway.last().json() == {"ern": SUBSCRIPTION, "status": "INACTIVE"}
+
+
+def test_an_empty_filter_is_sent_because_it_removes_the_filter(gateway, ens):
+    gateway.answer("ens", "set-subscription-filter", {"ern": SUBSCRIPTION, "filter": {}})
+
+    assert ens.set_subscription_filter(SUBSCRIPTION, {}).filter == {}
+    assert gateway.last().json() == {"ern": SUBSCRIPTION, "filter": {}}
+
+
+def test_listing_the_emails_that_have_not_gone_out(gateway, ens):
+    gateway.answer("ens", "list-emails", {"total": 1, "emails": [
+        {"emailId": "e-1", "messageId": "m-1", "subscriptionErn": SUBSCRIPTION,
+         "recipient": "ops@example.com", "subject": "[euclid] Disk full", "status": "FAILED",
+         "attempts": 10, "lastError": "550 no such user", "created": "2026-12-28",
+         "expireAt": "2027-01-11"}]})
+
+    failed, = ens.list_emails(TOPIC, status="FAILED", limit=5)
+
+    assert gateway.last().json() == {"topicErn": TOPIC, "status": "FAILED", "limit": 5}
+    assert (failed.recipient, failed.attempts, failed.last_error) == ("ops@example.com", 10, "550 no such user")
+    # Given up on, so there is no next attempt to report.
+    assert failed.next_attempt_at == "" and failed.expire_at == "2027-01-11"
+
+    ens.list_emails(TOPIC)
+    assert "status" not in gateway.last().json()

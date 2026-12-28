@@ -9,10 +9,13 @@ One object, :class:`EuclidEns`, built from a session that has already logged in:
     ens.subscribe(topic.ern, eqs.get_queue_ern("orders"))
     ens.publish_message(topic.ern, '{"order": 17}')
 
+A subscription delivers to a queue, a bucket or an email address, and may filter on a message's
+attributes - see :meth:`~EuclidEns.subscribe`.
+
 The difference from EQS is what happens to a message once it is there. A queue holds a message
 until a consumer takes it; a topic hands each message to every subscriber and keeps it as a record
 of having done so. So there is no receive here, and no receipt handle: a subscriber consumes from
-its own queue, which is where the message was delivered.
+its own queue - or bucket, or mailbox - which is where the message was delivered.
 
 Three things about a topic can be changed while it is in service. :meth:`~EuclidEns.stop_topic`
 holds delivery without refusing publishers - what arrives meanwhile is kept and fanned out when the
@@ -29,21 +32,32 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from ..dto.com import Variant
-from ..dto.ens import (Message, Topic, CreateTopicResult, ListTopicsResult, MessageAttribute, MessageCount,
-                       MessagesResult, ResendResult, SubscribeResult, Subscription,
+from ..dto.ens import (Email, Message, Topic, CreateTopicResult, ListTopicsResult, MessageAttribute,
+                       MessageCount, MessagesResult, ResendResult, SubscribeResult, Subscription,
                        TopicDeleteAfterDeliveryResult, TopicMaxMessageLengthResult, TopicMetadata,
                        TopicRetentionResult, TopicStateResult, UpdateMessageBodyResult)
 from ..exceptions import EuclidServiceError
 from ..match import PREFIX, with_match
 from .base import ModuleClient
 
-__all__ = ["EuclidEns", "TARGET", "QUEUE", "DEFAULT_MAX_MESSAGE_LENGTH", "RUNNING", "STOPPED",
+__all__ = ["EuclidEns", "TARGET", "QUEUE", "BUCKET", "EMAIL", "ACTIVE", "INACTIVE",
+           "DEFAULT_MAX_MESSAGE_LENGTH", "RUNNING", "STOPPED",
            "INSTALLATION_RETENTION", "RETENTION_FOREVER", "EVERY_NAMESPACE"]
 
 TARGET = "ens"
 
-#: The only delivery protocol there is so far: a subscription's target is an EQS queue.
+#: What a subscription delivers to: an EQS queue, by its ERN...
 QUEUE = "SQS"
+#: ...an ESM bucket, by its ERN, each message becoming an object named
+#: ``<topic>/<yyyy>/<mm>/<dd>/<messageId>.<json|xml|txt>``...
+BUCKET = "ESM"
+#: ...or an email address, if the installation has email enabled.
+EMAIL = "EMAIL"
+
+#: What a subscription's ``status`` reads as: delivered to...
+ACTIVE = "ACTIVE"
+#: ...or passed over - see :meth:`EuclidEns.set_subscription_status`.
+INACTIVE = "INACTIVE"
 
 #: The largest message a topic accepts, in bytes.
 DEFAULT_MAX_MESSAGE_LENGTH = 1024 * 1024
@@ -409,18 +423,49 @@ class EuclidEns(ModuleClient):
 
     # -- subscriptions -----------------------------------------------------------------------
 
-    def subscribe(self, topic_ern: str, target_ern: str, target_type: str = QUEUE) -> SubscribeResult:
-        """Delivers a topic's messages onward to a queue from now on.
+    def subscribe(self, topic_ern: str, target_ern: str, target_type: str = QUEUE,
+                  filter: Mapping[str, str] | None = None) -> SubscribeResult:
+        """Delivers a topic's messages onward from now on - to a queue, a bucket or an address.
 
-        Only ``"SQS"`` is a target type so far, so ``target_ern`` names an EQS queue. A message
-        published before this call is not delivered retrospectively - a subscription says what
-        happens next.
+        A message published before this call is not delivered retrospectively - a subscription says
+        what happens next.
 
-        Not idempotent: a second call registers a second subscription and the queue then receives
-        every message twice, so a caller that may run twice checks :meth:`list_subscriptions` first.
+        Subscribing the same target again is the same subscription, with the same ERN: it keeps its
+        status, and its filter too unless this call names one.
+
+        :param target_ern: the ERN of a queue or bucket, or for :data:`EMAIL` the address itself.
+        :param target_type: :data:`QUEUE`, :data:`BUCKET` or :data:`EMAIL`. A bucket needs
+            ``esm:put-object`` on it, refused with HTTP 403 otherwise; an email's subject is the
+            message's ``subject`` attribute, or else the topic's name.
+        :param filter: message attribute names, each with a regular expression. Only a message that
+            has every one of them, each matching as a whole, is delivered: ``"shop"`` does not
+            match ``workshop``. None or empty delivers everything, or leaves the filter of an
+            existing subscription alone - :meth:`set_subscription_filter` is what removes one.
         """
-        return SubscribeResult.from_json(self._call("subscribe", {
-            "sourceErn": topic_ern, "type": target_type, "targetErn": target_ern}))
+        payload: dict[str, Any] = {"sourceErn": topic_ern, "type": target_type, "targetErn": target_ern}
+        if filter:
+            payload["filter"] = dict(filter)
+        return SubscribeResult.from_json(self._call("subscribe", payload))
+
+    def set_subscription_status(self, ern: str, status: str) -> Subscription:
+        """Switches one subscription off, or on again, leaving the topic's others alone.
+
+        Nothing is held for it: what is published while it is :data:`INACTIVE` is never delivered
+        to it. To have messages wait instead, :meth:`stop_topic`.
+
+        :param ern: the subscription's own ERN.
+        :param status: :data:`ACTIVE` or :data:`INACTIVE`.
+        """
+        return Subscription.from_json(self._call("set-subscription-status", {"ern": ern, "status": status}))
+
+    def set_subscription_filter(self, ern: str, filter: Mapping[str, str]) -> Subscription:
+        """Replaces one subscription's filter; an empty one removes it, so everything is delivered.
+
+        :param ern: the subscription's own ERN.
+        :param filter: as :meth:`subscribe` takes it.
+        """
+        return Subscription.from_json(self._call("set-subscription-filter", {
+            "ern": ern, "filter": dict(filter)}))
 
     def unsubscribe(self, ern: str) -> None:
         """Removes a subscription, by the ERN :meth:`subscribe` returned - not the topic's, and not
@@ -431,3 +476,16 @@ class EuclidEns(ModuleClient):
         """Every subscription currently registered on a topic."""
         subscriptions = self._call("list-subscriptions", {"topicErn": topic_ern}).get("subscriptions")
         return [Subscription.from_json(s) for s in subscriptions] if isinstance(subscriptions, list) else []
+
+    def list_emails(self, topic_ern: str, status: str = "", limit: int = 100) -> list[Email]:
+        """The emails a topic's :data:`EMAIL` subscriptions have not sent: waiting, being sent, or
+        given up on. A sent one is deleted, so an empty list is the healthy answer.
+
+        :param status: only ``PENDING``, ``SENDING`` or ``FAILED`` ones; empty for all.
+        :param limit: at most this many, which the server holds to between 1 and 1000.
+        """
+        payload: dict[str, Any] = {"topicErn": topic_ern, "limit": limit}
+        if status:
+            payload["status"] = status
+        emails = self._call("list-emails", payload).get("emails")
+        return [Email.from_json(e) for e in emails] if isinstance(emails, list) else []

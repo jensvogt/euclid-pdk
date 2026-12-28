@@ -1,5 +1,11 @@
 # euclid-pdk
 
+![Release](https://img.shields.io/github/v/release/jensvogt/euclid-pdk)
+![Downloads](https://img.shields.io/pepy/dt/euclid-pdk?label=downloads)
+![License](https://img.shields.io/github/license/jensvogt/euclid-pdk)
+![Language](https://img.shields.io/github/languages/top/jensvogt/euclid-pdk)
+![CI](https://img.shields.io/github/actions/workflow/status/jensvogt/euclid-pdk/python.yml)
+
 Python client library for the [euclid](https://github.com/jensvogt/euclid) server.
 
 It covers the three things everything else needs - the connection, request signing, and EAM,
@@ -7,7 +13,8 @@ euclid's access management module - and the thirteen modules an application spen
 (storage), EQS (queues), ENS (topics), EES (events), EKM (keys), ESS (secrets), EKV (key-value
 tables), EAG (the API gateway), EAP (the applications behind it), ETS (FTP and SFTP onto a bucket),
 EMO (monitoring), EAD (the audit trail) and EDS (the domain name service). Every command
-`euclid-cli` has is wrapped here. EMM and
+`euclid-cli` has is wrapped here, except `eap logs`: it follows an application's output over a
+WebSocket, which the standard library has no client for. EMM and
 EMD are deliberately not: no role can name their actions - EMM reaches every module's live process
 pool, EMD is the document store itself - so both are reached by an installation administrator
 rather than by an application.
@@ -229,7 +236,7 @@ total of a one-row listing, which is how `euclid-cli` counts them too.
 | `create_access_key`, `list_access_keys`, `delete_access_key` | the caller's own signing credentials |
 | `create_user_group`, `list_user_groups`, `get_user_group`, `delete_user_group`, `add_user_to_user_group`, `remove_user_from_user_group` | groups |
 | `create_account`, `list_accounts`, `get_account`, `delete_account` | accounts |
-| `create_namespace`, `list_namespaces`, `delete_namespace` | namespaces |
+| `create_namespace`, `get_namespace`, `list_namespaces`, `delete_namespace` | namespaces |
 | `create_role`, `update_role`, `get_role`, `list_roles`, `delete_role` | what a set of permissions is called |
 | `grant_role`, `revoke_role`, `list_grants` | who may do what, and where |
 | `check_permission`, `list_permissions` | why a call was allowed or refused, and what can be granted at all |
@@ -319,12 +326,12 @@ connection.
 | `upload_directory`, `download_bucket` | a local directory tree, one object per file |
 | `get_object_size`, `verify_objects` | one object's size; checking a bucket's bytes against its rows, and deleting what lost them |
 | `stop_bucket`, `start_bucket` | refusing writes without hiding what is stored |
-| `set_bucket_versioning`, `list_object_versions` | keeping what an overwrite replaced |
+| `set_bucket_versioning`, `set_bucket_max_versions`, `list_object_versions` | keeping what an overwrite replaced |
 | `set_bucket_lifecycle`, `get_bucket_lifecycle`, `delete_bucket_lifecycle` | when objects are archived |
 | `archive_object`, `restore_object` | moving one object's bytes, on demand |
 | `list_objects`, `copy_object`, `move_object`, `rename_object` | objects - the whole subtree, or one level with `delimiter="/"` |
 | `count_objects`, `get_object_count` | how many there are, under a prefix or matching an expression; or the bucket's stored running total |
-| `delete_object`, `delete_objects`, `purge_bucket` | deleting them |
+| `delete_object`, `delete_objects`, `delete_objects_matching`, `purge_bucket` | deleting them |
 | `touch_object` | re-announcing objects to listeners that missed their creation |
 | `add_object_attribute`, `set_object_attribute`, `list_object_attributes`, `delete_object_attribute` | user-defined attributes |
 | `subscribe`, `unsubscribe`, `list_subscriptions`, `parse_bucket_event` | announcing a bucket's events to a queue or a topic |
@@ -338,6 +345,17 @@ what the source holds now - no versions, and archived objects skipped rather tha
 object costs no bytes where both buckets' files share a file system, being a hard link. `rename_bucket`
 now moves what outside ESM named the bucket as well - applications, grants and upload routes - and
 says how many of each; a bucket an application's `euclid/` folder declares is renamed there instead.
+
+`purge_bucket`, `delete_objects_matching`, `touch_object` and `download_bucket` take a `match_type`
+like the listings do. For the three that change what they match, a pattern with no text raises
+`ValueError`: it is a pattern that went missing on the way, and would otherwise mean the whole
+bucket. `delete_objects` with no keys sends nothing, for the same reason. A download by anything but
+a prefix keeps each object's whole key as its path:
+
+```python
+esm.delete_objects_matching(bucket_ern, r"^tmp/.*\.part$", match_type=REGEX, notify=False)
+esm.download_bucket(bucket_ern, "xml", r"\.xml$", match_type=REGEX)
+```
 
 `verify_objects(..., delete_kinds=NOTHING_LEFT)` deletes what it finds of the kinds named, as the
 page comes in and through `delete_object`, so counters, versions and events are what any delete
@@ -370,6 +388,21 @@ Versioning applies to writes from here on: turning it on recovers nothing alread
 turning it off deletes none of the versions already kept — what it stops is new ones being made. A
 listing's `versioning` flag is the bucket's rather than the key's, which is what explains a single
 version coming back.
+
+`max_versions` caps how many versions of a key are kept before the oldest is pruned; zero keeps
+every one, which is a bucket that grows with every overwrite. `set_bucket_max_versions` sends only
+the cap, which the server reads as "leave the versioning setting alone" — so capping a bucket
+cannot turn versioning on by accident.
+
+A version can be read, downloaded and deleted individually: `get_object(..., version_id=)`,
+`download_file(..., version_id=)` and `delete_object(ern, version_id=)`. Deleting without one
+removes the key as a whole; naming one removes that version and leaves the others, which is how a
+bad overwrite is undone rather than compounded.
+
+**`StoredObject.unchanged` is worth branching on.** On a bucket that keeps versions, writing the
+bytes a key already holds stores nothing and answers with the version that was already there — so a
+caller counting versions, or logging what it wrote, would otherwise record a write that never
+happened.
 
 Lifecycle rules **replace** rather than merge, and where several match a key the longest prefix
 wins, so a general rule can be given an exception without being rewritten. `delete_bucket_lifecycle`
@@ -505,7 +538,9 @@ instrumentation that polls every few seconds would otherwise keep a pool permane
 | `set_topic_delete_after_delivery` | dropping a message once every subscription has it |
 | `publish_message`, `list_messages`, `get_message_count`, `purge_topic`, `purge_all_topics` | messages |
 | `get_message_attribute`, `set_message_attribute` | message attributes |
-| `subscribe`, `unsubscribe`, `list_subscriptions` | delivering a topic's messages to a queue |
+| `subscribe`, `unsubscribe`, `list_subscriptions` | delivering a topic's messages to a queue, a bucket or an email address |
+| `set_subscription_status`, `set_subscription_filter` | pausing one subscription; choosing what it gets |
+| `list_emails` | emails still to be sent, or given up on |
 | `call(action, payload)` | anything the server gained that this SDK has not wrapped yet |
 
 The difference from EQS is what happens to a message once it is there. A queue holds a message until
@@ -517,6 +552,24 @@ own queue, which is where the message was delivered:
 ens.subscribe(topic_ern, eqs.get_queue_ern("orders"))
 ens.publish_message(topic_ern, '{"order": 17}', priority="HIGH")
 ```
+
+A target is a queue unless `target_type` says otherwise: `BUCKET` stores each message as an object,
+and `EMAIL` sends it to an address, where the installation has email enabled. A `filter` names
+message attributes and the expression each has to match *as a whole*; a message without one of them
+is not delivered:
+
+```python
+from euclid.modules.ens import BUCKET, EMAIL, INACTIVE
+
+ens.subscribe(topic_ern, archive_bucket_ern, BUCKET)
+sub = ens.subscribe(topic_ern, "ops@example.com", EMAIL, filter={"kind": "order|refund"})
+
+ens.set_subscription_filter(sub.ern, {})            # everything again
+ens.set_subscription_status(sub.ern, INACTIVE)      # what is published meanwhile is not held
+```
+
+Subscribing the same target again is the same subscription: it keeps its ERN and status, and its
+filter unless a new one is named.
 
 **Stopping a topic holds delivery without refusing publishers.** A stopped topic still accepts what
 is published to it and keeps it; it simply does not fan it out — which is what a subscriber being
@@ -768,6 +821,7 @@ through.
 | `type=JOB`, `schedule=` on a create or update | something that runs once and finishes |
 | `start_application`, `stop_application` | running |
 | `list_applications`, `get_application` | what is deployed, and what is answering |
+| `list_job_runs`, `delete_job_run`, `clear_job_history` | when a job ran, how long it took and how it ended |
 | `copy_application`, `scale_application`, `restart_application` | moving, sizing and cycling one |
 | `apply_infrastructure` | the resources an application declares it needs |
 | `list_nodes`, `get_node`, `drain_node`, `delete_node` | the hosts instances are placed on |
@@ -838,6 +892,19 @@ as well. `Application.is_job` and `is_scheduled` are the two questions worth ask
 `state`, since a job that has finished is `STOPPED` — which on a process would mean something had
 gone wrong and on a job means it did its work. `next_run_at` is when the schedule next fires, and is
 empty rather than 1970 when there is no schedule.
+
+`list_job_runs` is the history, newest first and one row per process, so a job that needed three
+tries shows two failures and a success sharing an `instance_id`:
+
+```python
+for run in eap.list_job_runs("nightly-report").runs:
+    print(run.started_at, run.state, run.elapsed_ms, run.exit)
+
+eap.list_applications(type=JOB)                      # only the jobs
+```
+
+A run still going has an empty `ended_at`, and neither `delete_job_run` nor `clear_job_history`
+removes it.
 
 Two asymmetries, both deliberate. `create_application` leaves `type` and `schedule` out of the
 request entirely when they are not given, so an installation older than these fields is not handed
@@ -945,10 +1012,11 @@ it regardless.
 
 | Method | Action |
 | --- | --- |
-| `create_route`, `create_module_route`, `get_route`, `list_routes`, `delete_route` | routes |
+| `create_route`, `create_module_route`, `get_route`, `list_routes`, `count_routes`, `delete_route` | routes, listed and counted by route ID |
 | `create_upload_route` | a path whose request bodies are written into a bucket |
 | `timeout=` on a create or update | how long the gateway waits for this route's target |
 | `update_route`, `set_route_active` | changing one |
+| `list_allowed_sources`, `add_allowed_sources`, `remove_allowed_sources` | the networks a route may be called from |
 | `copy_route`, `rename_route` | a new route made from another, with what differs; another name for one |
 | `list_listeners` | the ports the gateway answers on, and whether it is answering |
 | `metrics` | EAG's own metrics |
@@ -990,6 +1058,18 @@ refused), and can confine keys to a prefix, cap the size and restrict content ty
 ```python
 eag.create_upload_route("partner-drop", "/upload", inbox_bucket_ern, authentication=BASIC_AUTH,
                         key_prefix="partner/", max_bytes=50 << 20, content_types=["application/pdf"])
+```
+
+**A route can be restricted to networks**, with `allowed_sources` on a create or update. They are
+checked before authentication and against the connection's own address, so behind another proxy it
+is the proxy that has to be listed. An empty list means *anywhere*, which gives the partial changes
+two edges: the first source added to an open route closes it to everybody else, and removing the
+last one is refused with a 409 unless `open_route=True` says that opening it is what is wanted.
+
+```python
+eag.update_route("orders", allowed_sources=["10.0.0.0/8"])
+eag.add_allowed_sources("orders", "192.168.1.7")
+eag.remove_allowed_sources("orders", "10.0.0.0/8")
 ```
 
 `copy_route` takes everything the source has and changes what it names, exactly as `update_route`

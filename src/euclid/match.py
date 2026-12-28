@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from typing import Any, MutableMapping
 
-__all__ = ["PREFIX", "ENDS_WITH", "CONTAINS", "REGEX", "MATCH_TYPES", "with_match"]
+__all__ = ["PREFIX", "ENDS_WITH", "CONTAINS", "REGEX", "MATCH_TYPES", "with_match", "with_bulk_match"]
 
 #: The name starts with the text - what every list action did before match types existed.
 PREFIX = "prefix"
@@ -49,3 +49,18 @@ def with_match(payload: MutableMapping[str, Any], match_type: str) -> MutableMap
     if match_type != PREFIX:
         payload["matchType"] = match_type
     return payload
+
+
+def with_bulk_match(payload: MutableMapping[str, Any], match_type: str) -> MutableMapping[str, Any]:
+    """:func:`with_match`, for the actions that change every object they match.
+
+    One rule more: a match type other than :data:`PREFIX` needs a text. No prefix has always meant
+    the whole bucket, but a pattern that is empty is one that went missing on the way - and taking
+    it for the whole bucket would delete what nobody named. The server refuses it too.
+
+    :raises ValueError: for an unknown match type, or a pattern with no text.
+    """
+    if match_type != PREFIX and match_type in MATCH_TYPES and not payload.get("prefix"):
+        raise ValueError(f"match_type {match_type!r} needs a text to match; "
+                         "leave it out to mean the whole bucket")
+    return with_match(payload, match_type)

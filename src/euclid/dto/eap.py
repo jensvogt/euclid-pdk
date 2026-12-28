@@ -18,7 +18,8 @@ from . import _json
 __all__ = ["Application", "Endpoint", "LogLevelResult", "Node", "NodeApplication",
            "ListNodesResult", "NodeStateResult", "RebalanceResult", "Platform",
            "EgressLimits", "EgressSite", "EgressSitesResult", "EgressSiteRemoved",
-           "InfrastructureResult", "InfrastructureChange", "InfrastructureKept", "RestartResult"]
+           "InfrastructureResult", "InfrastructureChange", "InfrastructureKept", "RestartResult",
+           "JobRun", "JobRunsResult"]
 
 
 @dataclass
@@ -120,6 +121,8 @@ class Application:
     endpoints: list[Endpoint] = field(default_factory=list)
     created: str = ""
     modified: str = ""
+    #: The artifact's size in bytes as deployed; zero for one deployed before this was recorded.
+    artifact_size: int = 0
 
     @staticmethod
     def from_json(document: Any) -> "Application":
@@ -143,7 +146,8 @@ class Application:
             _json.text(document, "desiredState"), _json.text(document, "state"),
             _json.number(document, "instances"),
             [Endpoint.from_json(e) for e in _json.documents(document, "endpoints")],
-            _json.text(document, "created"), _json.text(document, "modified"))
+            _json.text(document, "created"), _json.text(document, "modified"),
+            _json.number(document, "artifactSize"))
 
     @property
     def is_running(self) -> bool:
@@ -525,3 +529,62 @@ class EgressSiteRemoved:
     def from_json(document: Any) -> "EgressSiteRemoved":
         return EgressSiteRemoved(_json.text(document, "applicationId"), _json.text(document, "site"),
                                  _json.flag(document, "removed"))
+
+
+@dataclass
+class JobRun:
+    """One process of a job, from its start to its end.
+
+    A process rather than a firing of the schedule: a job that fails is started again in the same
+    slot, and each attempt is a run of its own sharing the ``instance_id``. ``run_id`` is the only
+    field that names one run.
+    """
+
+    run_id: str = ""
+    instance_id: str = ""
+    node: str = ""
+    host: str = ""
+    #: The process ID on that node; -1 when the worker did not say.
+    pid: int = 0
+    #: ``RUNNING``, then ``COMPLETED``, ``CRASHED``, ``OOM_KILLED``, ``STOPPED``, or ``LOST`` when
+    #: its end was never reported.
+    state: str = ""
+    started_at: str = ""
+    #: Empty while it is still running.
+    ended_at: str = ""
+    #: How long it took - or, while it runs, how long it has been running.
+    elapsed_ms: int = 0
+    #: How it ended in the worker's words, such as ``exit code 0``.
+    exit: str = ""
+
+    @staticmethod
+    def from_json(document: Any) -> "JobRun":
+        return JobRun(
+            _json.text(document, "runId"), _json.text(document, "instanceId"),
+            _json.text(document, "node"), _json.text(document, "host"), _json.number(document, "pid"),
+            _json.text(document, "state"), _json.text(document, "startedAt"),
+            _json.text(document, "endedAt"), _json.number(document, "elapsedMs"),
+            _json.text(document, "exit"))
+
+    @property
+    def is_running(self) -> bool:
+        return self.state == "RUNNING"
+
+
+@dataclass
+class JobRunsResult:
+    """One page of a job's runs, newest first, and how many are on record.
+
+    ``type`` tells an empty history apart: a ``PROCESS`` keeps none, a ``JOB`` has not run.
+    """
+
+    application_id: str = ""
+    type: str = ""
+    runs: list[JobRun] = field(default_factory=list)
+    total: int = 0
+
+    @staticmethod
+    def from_json(document: Any) -> "JobRunsResult":
+        return JobRunsResult(_json.text(document, "applicationId"), _json.text(document, "type"),
+                             [JobRun.from_json(r) for r in _json.documents(document, "runs")],
+                             _json.number(document, "total"))

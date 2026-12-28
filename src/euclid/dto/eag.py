@@ -13,7 +13,7 @@ from typing import Any
 
 from . import _json
 
-__all__ = ["Route", "RouteUpload", "Listener", "ListenerCertificate", "ListListenersResult"]
+__all__ = ["Route", "RouteUpload", "AllowedSources", "Listener", "ListenerCertificate", "ListListenersResult"]
 
 
 @dataclass
@@ -78,6 +78,9 @@ class Route:
     #: What an upload route writes and accepts. Always present, and only meaningful when
     #: :attr:`is_upload_route`.
     upload: RouteUpload = field(default_factory=RouteUpload)
+    #: The networks a caller may connect from, in CIDR notation as the server stores them. Empty
+    #: means anywhere, not nowhere - see :attr:`is_restricted`.
+    allowed_sources: list[str] = field(default_factory=list)
 
     @staticmethod
     def from_json(document: Any) -> "Route":
@@ -91,7 +94,13 @@ class Route:
             _json.number(document, "timeout"),
             _json.text(document, "created"), _json.text(document, "modified"),
             _json.text(document, "type"),
-            RouteUpload.from_json(document.get("upload") if isinstance(document, dict) else None))
+            RouteUpload.from_json(document.get("upload") if isinstance(document, dict) else None),
+            _json.strings(document, "allowedSources"))
+
+    @property
+    def is_restricted(self) -> bool:
+        """Whether this route answers only the networks it lists, rather than anybody."""
+        return bool(self.allowed_sources)
 
     @property
     def is_module_route(self) -> bool:
@@ -102,6 +111,31 @@ class Route:
     def is_upload_route(self) -> bool:
         """Whether this route writes request bodies into a bucket rather than forwarding them."""
         return self.type == "UPLOAD"
+
+
+@dataclass
+class AllowedSources:
+    """The networks one route may be called from, after the call that answered with this.
+
+    ``restricted`` is there because an empty list is easily read as "nobody": it means everybody.
+    """
+
+    route_id: str = ""
+    allowed_sources: list[str] = field(default_factory=list)
+    count: int = 0
+    restricted: bool = False
+    #: What an add put in; one that was listed already is left out. Empty for the other calls.
+    added: list[str] = field(default_factory=list)
+    #: What a removal took out. Empty for the other calls.
+    removed: list[str] = field(default_factory=list)
+
+    @staticmethod
+    def from_json(document: Any) -> "AllowedSources":
+        sources = _json.strings(document, "allowedSources")
+        return AllowedSources(
+            _json.text(document, "routeId"), sources, _json.number(document, "count"),
+            _json.flag(document, "restricted", bool(sources)),
+            _json.strings(document, "added"), _json.strings(document, "removed"))
 
 
 @dataclass

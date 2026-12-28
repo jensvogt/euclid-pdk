@@ -776,3 +776,44 @@ def test_a_reapply_that_changes_nothing_says_so(gateway, eap):
     gateway.answer("eap", "apply-infrastructure", {"applicationId": "orders", "declared": True})
 
     assert not eap.apply_infrastructure("orders").changed
+
+
+# -- job history ----------------------------------------------------------------------------------
+
+
+def test_a_jobs_runs_say_how_each_attempt_ended(gateway, eap):
+    gateway.answer("eap", "list-job-runs", {"applicationId": "nightly", "type": "JOB", "total": 12, "runs": [
+        {"runId": "r-2", "instanceId": "i-1", "node": "box-1", "host": "10.0.0.4", "pid": 812,
+         "state": "RUNNING", "startedAt": "2026-12-28T02:01:00Z", "elapsedMs": 4000},
+        {"runId": "r-1", "instanceId": "i-1", "node": "box-1", "host": "10.0.0.4", "pid": 811,
+         "state": "CRASHED", "startedAt": "2026-12-28T02:00:00Z", "endedAt": "2026-12-28T02:00:30Z",
+         "elapsedMs": 30000, "exit": "exit code 1"}]})
+
+    history = eap.list_job_runs("nightly", page_size=2)
+
+    assert gateway.last().json() == {"applicationId": "nightly", "pageSize": 2, "pageIndex": 0}
+    assert (history.type, history.total) == (JOB, 12)
+    running, crashed = history.runs
+    assert running.is_running and running.ended_at == "" and running.elapsed_ms == 4000
+    assert not crashed.is_running and crashed.exit == "exit code 1"
+    assert running.instance_id == crashed.instance_id and running.run_id != crashed.run_id
+
+
+def test_removing_job_history(gateway, eap):
+    gateway.answer("eap", "delete-job-run", {"applicationId": "nightly", "runId": "r-1", "deleted": True})
+    gateway.answer("eap", "clear-job-history", {"applicationId": "nightly", "removed": 11})
+
+    eap.delete_job_run("nightly", "r-1")
+    assert gateway.last().json() == {"applicationId": "nightly", "runId": "r-1"}
+
+    assert eap.clear_job_history("nightly") == 11
+    assert gateway.last().json() == {"applicationId": "nightly"}
+
+
+def test_listing_only_the_jobs(gateway, eap):
+    gateway.answer("eap", "list-applications", {"applications": [dict(APPLICATION, type="JOB", artifactSize=2048)]})
+
+    job, = eap.list_applications(type=JOB)
+
+    assert gateway.last().json() == {"prefix": "", "type": "JOB"}
+    assert job.is_job and job.artifact_size == 2048
