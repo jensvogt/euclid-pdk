@@ -27,6 +27,7 @@ from ..dto.eqs import (Queue, CreateQueueResult, ListQueuesResult, Message, Mess
                        MessageMetadata, MessagesResult, QueueMaxMessageLengthResult, QueueMetadata,
                        QueueStatusResult, RedriveDlqResult, SendBatchResult, UpdateMessageBodyResult)
 from ..exceptions import EuclidServiceError
+from ..match import PREFIX, with_match
 from .base import ModuleClient
 
 __all__ = ["EuclidEqs", "TARGET", "DEFAULT_VISIBILITY", "DEFAULT_MAX_RETRIES",
@@ -121,17 +122,32 @@ class EuclidEqs(ModuleClient):
 
     def list_queues(self, prefix: str = "", page_size: int = 10, page_index: int = 0,
                     sort_column: str = "name", sort_direction: str = "asc",
-                    include_internal: bool = False) -> ListQueuesResult:
+                    include_internal: bool = False, match_type: str = PREFIX) -> ListQueuesResult:
         """One page of queues, and how many exist in total.
 
         euclid's own queues - the delivery queue behind a bucket listener, say - are left out
         unless ``include_internal`` asks for them, so a listing shows what a person would
-        recognise. A component looking for the queues it created has to ask.
+        recognise. A component looking for the queues it created has to ask, and only an
+        administrator is answered: for anybody else the ask is dropped rather than refused.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
         """
-        return ListQueuesResult.from_json(self._call("list-queues", {
+        return ListQueuesResult.from_json(self._call("list-queues", with_match({
             "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
             "sortColumn": sort_column, "sortDirection": sort_direction,
-            "includeInternal": include_internal}))
+            "includeInternal": include_internal}, match_type)))
+
+    def count_queues(self, prefix: str = "", include_internal: bool = False,
+                     match_type: str = PREFIX) -> int:
+        """How many queues there are, optionally only those whose name matches.
+
+        The total of a one-row :meth:`list_queues`, which is how ``euclid-cli eqs get-queue-count``
+        answers it too - so ``include_internal`` follows the same rule there as here.
+        """
+        return self.list_queues(prefix, page_size=1, include_internal=include_internal,
+                                match_type=match_type).total
 
     def get_queue(self, name_or_ern: str) -> Queue:
         """One queue, by name or by ERN.
@@ -438,16 +454,26 @@ class EuclidEqs(ModuleClient):
             messages.extend(batch)
 
     def list_messages(self, queue_ern: str, page_size: int = 10, page_index: int = 0,
-                      sort_column: str = "created", sort_direction: str = "asc") -> MessagesResult:
+                      sort_column: str = "created", sort_direction: str = "asc",
+                      body: str = "", match_type: str = PREFIX) -> MessagesResult:
         """One page of a queue's messages, without receiving them.
 
         A read rather than a lease: nothing here becomes invisible, nothing counts as a delivery,
         and nothing can be deleted by receipt handle afterwards. It is how a queue is inspected,
         not how it is consumed.
+
+        :param body: only the messages whose body matches this text; empty lists them all. The
+            body is the only thing searched, there being nothing else of a message to search by,
+            and ``total`` counts the matches rather than the queue.
+        :param match_type: how ``body`` is matched. :data:`~euclid.match.PREFIX` by default, so
+            :data:`~euclid.match.CONTAINS` is usually the one wanted. See :mod:`euclid.match`.
         """
-        return MessagesResult.from_json(self._call("list-messages", {
-            "queueErn": queue_ern, "pageSize": page_size, "pageIndex": page_index,
-            "sortColumn": sort_column, "sortDirection": sort_direction}))
+        payload: dict[str, Any] = {"queueErn": queue_ern, "pageSize": page_size, "pageIndex": page_index,
+                                   "sortColumn": sort_column, "sortDirection": sort_direction}
+        if body:
+            # Sent as "prefix", the search text's name in every other list request.
+            payload["prefix"] = body
+        return MessagesResult.from_json(self._call("list-messages", with_match(payload, match_type)))
 
     def delete_message(self, receipt_handle: str) -> None:
         """Deletes a received message, by the handle the receive handed out.

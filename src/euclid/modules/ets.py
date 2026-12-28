@@ -35,6 +35,7 @@ from __future__ import annotations
 from typing import Any, Iterable
 
 from ..dto.ets import TransferServer
+from ..match import PREFIX, with_match
 from .base import ModuleClient
 
 __all__ = ["EuclidEts", "TARGET", "FTP", "SFTP", "EVERY_INTERFACE",
@@ -182,9 +183,14 @@ class EuclidEts(ModuleClient):
             payload["pasvMax"] = pasv_max
         return self._server("update-server", payload)
 
-    def list_servers(self, prefix: str = "") -> list[TransferServer]:
-        """The transfer servers whose ID starts with a prefix; an empty prefix lists them all."""
-        servers = self._call("list-servers", {"prefix": prefix}).get("servers")
+    def list_servers(self, prefix: str = "", match_type: str = PREFIX) -> list[TransferServer]:
+        """The transfer servers whose ID matches; an empty ``prefix`` lists them all.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
+        """
+        servers = self._call("list-servers", with_match({"prefix": prefix}, match_type)).get("servers")
         return [TransferServer.from_json(s) for s in servers] if isinstance(servers, list) else []
 
     def get_server(self, server_id: str) -> TransferServer:

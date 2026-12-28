@@ -30,6 +30,7 @@ from ..dto.eap import (Application, EgressSite, EgressSiteRemoved, EgressSitesRe
                        InfrastructureResult,
                        ListNodesResult, LogLevelResult, Node, NodeStateResult, Platform,
                        RebalanceResult, RestartResult)
+from ..match import PREFIX, with_match
 from .base import ModuleClient
 
 __all__ = ["EuclidEap", "TARGET", "JAVA", "JAVA21", "JAVA25", "PYTHON", "NODEJS", "BINARY",
@@ -98,6 +99,14 @@ DEFAULT_MAX_INSTANCES = 1
 
 #: How long an instance has to become ready before the manager gives up on it, in milliseconds.
 DEFAULT_READY_TIMEOUT_MS = 30000
+
+
+def _pruning(payload: dict[str, Any], prune: bool) -> dict[str, Any]:
+    """Says ``prune: false`` when that is what is meant, and nothing otherwise - pruning is the
+    server's default, so the request that asks for nothing new is the one it always understood."""
+    if not prune:
+        payload["prune"] = False
+    return payload
 
 
 class EuclidEap(ModuleClient):
@@ -379,47 +388,72 @@ class EuclidEap(ModuleClient):
 
     # -- infrastructure ----------------------------------------------------------------------
 
-    def apply_infrastructure(self, application_id: str) -> InfrastructureResult:
+    def apply_infrastructure(self, application_id: str, prune: bool = True) -> InfrastructureResult:
         """Makes the installation match the application's own infrastructure declaration.
 
         The declaration is a file the application has already stored beside its artifact -
         ``<application_id>.euclid.json`` in the bucket it deploys from - naming the queues, topics
-        and buckets it owns and the ones belonging to others that it reaches. This applies it:
-        creates what is missing, grants the access it asks for, and **deletes what this application
-        created and the declaration no longer names**, with everything that resource held.
+        and buckets it owns and the ones belonging to others that it uses. This applies it:
+        creates what is missing with the settings the file names, brings what exists into line,
+        adopts an untagged object of the right name, makes its access grants exactly the ones it
+        asks for, and removes what it owned and no longer declares - **when that is empty**. See
+        :class:`~euclid.dto.eap.InfrastructureResult` for how each of those is reported.
 
         Applying is idempotent and changes nothing about the running instances - the modification
         date is deliberately not stamped, so the manager does not read it as a new revision and
         cycle the pool. It happens on its own whenever the application is created, updated or
         redeployed; this is for reconciling without a deploy.
 
+        :param prune: ``False`` keeps everything no longer declared, even what is empty; each is
+            then in ``kept`` and stays owned.
+
         An application with no declaration stored is answered rather than refused, with
         :attr:`InfrastructureResult.declared` false. A declaration that cannot be applied is an
-        error: one that names a resource belonging to another application, or claims one it does not
-        own, raises rather than being partly applied.
+        error: one that names a resource belonging to another application, or uses one that does
+        not exist, raises with HTTP 400 rather than being partly applied.
         """
         return InfrastructureResult.from_json(
-            self._call("apply-infrastructure", {"applicationId": application_id}))
+            self._call("apply-infrastructure", _pruning({"applicationId": application_id}, prune)))
 
-    def list_applications(self, prefix: str = "") -> list[Application]:
-        """The applications whose ID starts with a prefix; an empty prefix lists them all."""
-        applications = self._call("list-applications", {"prefix": prefix}).get("applications")
+    def list_applications(self, prefix: str = "", match_type: str = PREFIX) -> list[Application]:
+        """The applications whose ID matches; an empty ``prefix`` lists them all.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
+        """
+        applications = self._call("list-applications",
+                                  with_match({"prefix": prefix}, match_type)).get("applications")
         return [Application.from_json(a) for a in applications] if isinstance(applications, list) else []
 
     def get_application(self, application_id: str) -> Application:
         """One application, by its ID, with the instances that are answering for it."""
         return self._application("get-application", {"applicationId": application_id})
 
-    def plan_infrastructure(self, application_id: str) -> InfrastructureResult:
+    def plan_infrastructure(self, application_id: str, declaration: Mapping[str, Any] | None = None,
+                            prune: bool = True) -> InfrastructureResult:
         """Says what :meth:`apply_infrastructure` would do, without doing any of it.
 
-        The same answer, from the same comparison, with nothing written - so ``deleted`` is the
-        half to read here. A reconcile is full: a resource this application created and the
-        declaration no longer names is removed, taking a queue's messages or a bucket's objects
-        with it. Seeing that list before the apply rather than after is the whole point.
+        The same answer, from the same comparison, with nothing written and ``dry_run`` set - so
+        ``deleted`` and ``kept`` are the halves to read here. Seeing those before the apply rather
+        than after is the whole point.
+
+        An action of its own rather than a flag on the apply: an EAP that predates dry runs would
+        ignore a flag it did not know and apply for real, removals included, where an action it does
+        not know it refuses.
+
+        :param declaration: a declaration to plan with instead of the stored one - what
+            ``euclid-cli eap apply --dry-run`` does with a folder before storing it. The merged
+            document, as a mapping; reading and merging an ``euclid/`` folder is the CLI's. It has to
+            name this application or none, and is refused with HTTP 400 otherwise. There is no
+            counterpart on the apply: one applied without being stored would be undone by the next
+            deploy, which applies the stored one.
+        :param prune: as for :meth:`apply_infrastructure`.
         """
-        return InfrastructureResult.from_json(self._call("plan-infrastructure",
-                                                         {"applicationId": application_id}))
+        payload = _pruning({"applicationId": application_id}, prune)
+        if declaration is not None:
+            payload["declaration"] = dict(declaration)
+        return InfrastructureResult.from_json(self._call("plan-infrastructure", payload))
 
     def set_application_limits(self, application_id: str, memory_limit_mb: int | None = None,
                                cpu_limit: float | None = None) -> Application:
@@ -475,6 +509,31 @@ class EuclidEap(ModuleClient):
         """Every stored platform declaration in the account."""
         platforms = self._call("list-platforms", {}).get("platforms")
         return [Platform.from_json(p) for p in platforms] if isinstance(platforms, list) else []
+
+    def apply_platform(self, declaration: Mapping[str, Any], name: str = DEFAULT_PLATFORM,
+                       prune: bool = True) -> InfrastructureResult:
+        """Applies a platform declaration: the shared objects no one application owns.
+
+        The bucket an FTP server writes into, a topic several services publish to. Applied by the
+        same engine as :meth:`apply_infrastructure`, with three differences: the declaration is
+        handed over here rather than read from beside an artifact, since a platform has none; it
+        owns and never uses, having no principal to grant to; and what it owns is tagged
+        ``platform:<name>``. Applications reach those objects with ``uses`` in their own
+        declarations. The declaration applied is stored, and is what :meth:`get_platform` returns.
+
+        :param declaration: the merged declaration document, as ``euclid-cli eap apply --platform``
+            builds it from a folder. It must name no application and use nothing - both refused
+            with HTTP 400.
+        :param prune: as for :meth:`apply_infrastructure`.
+        """
+        return InfrastructureResult.from_json(self._call(
+            "apply-platform", _pruning({"name": name, "declaration": dict(declaration)}, prune)))
+
+    def plan_platform(self, declaration: Mapping[str, Any], name: str = DEFAULT_PLATFORM,
+                      prune: bool = True) -> InfrastructureResult:
+        """Says what :meth:`apply_platform` would do, and does none of it - nothing is stored."""
+        return InfrastructureResult.from_json(self._call(
+            "plan-platform", _pruning({"name": name, "declaration": dict(declaration)}, prune)))
 
     # -- egress ------------------------------------------------------------------------------
 

@@ -121,6 +121,34 @@ class EuclidEds(ModuleClient):
         """
         return DeleteZoneResult.from_json(self._call("delete-zone", {"name": name}))
 
+    def update_zone(self, name: str, ttl: int | None = None,
+                    description: str | None = None) -> HostedZone:
+        """Changes what a zone says about itself - its TTL and description - and nothing else.
+
+        Only what is given is sent, so the TTL can be set without resending the description, and an
+        empty description clears it rather than being read as "not given".
+
+        :param ttl: the zone's default TTL, 1 to :data:`MAX_TTL` seconds. **Not 0 here**, unlike
+            :meth:`create_zone` where 0 means the installation's default: an update that quietly set
+            a zone to 300 because somebody typed 0 would be a change nobody asked for.
+        :raises ValueError: if neither is given, or the TTL is out of range - both refused by the
+            server too.
+
+        The zone's serial moves even when only the description changed. The zone's TTL is in its
+        SOA, so a TTL change is a change to what is answered, and a serial that did not move would
+        hide it from a secondary.
+        """
+        if ttl is None and description is None:
+            raise ValueError("nothing to change; give ttl, description or both")
+        if ttl is not None and not 1 <= ttl <= MAX_TTL:
+            raise ValueError(f"ttl must be between 1 and {MAX_TTL} seconds; 0 is not a zone's TTL")
+        payload: dict[str, Any] = {"name": name}
+        if ttl is not None:
+            payload["ttl"] = ttl
+        if description is not None:
+            payload["description"] = description
+        return HostedZone.from_json(self._call("update-zone", payload))
+
     # -- records -----------------------------------------------------------------------------
 
     def put_record(self, zone: str, name: str, type: str, values: Iterable[str],
@@ -129,7 +157,7 @@ class EuclidEds(ModuleClient):
 
         **This replaces rather than adds.** A record set is what DNS actually stores, so three A
         records at one name are one call with three values - and a second call with one value
-        leaves one, not four. Read it with :meth:`list_records` first if the intent is to add.
+        leaves one, not four. :meth:`update_record` is the one that adds or removes a value.
 
         :param zone: the zone, which has to exist and be the caller's.
         :param name: the owner name. :data:`ZONE_APEX`, the empty string, a bare label like
@@ -164,10 +192,41 @@ class EuclidEds(ModuleClient):
     def delete_record(self, zone: str, name: str, type: str) -> None:
         """Deletes the whole record set at one name and type.
 
-        Not one value of it: the set is the unit, so removing one of three A records is a
-        :meth:`put_record` with the other two. A name and type holding nothing is a 404.
+        Not one value of it: the set is the unit, so removing one of three A records is an
+        :meth:`update_record`. A name and type holding nothing is a 404.
         """
         self._call("delete-record", {"zone": zone, "name": name, "type": type})
+
+    def update_record(self, zone: str, name: str, type: str, ttl: int | None = None,
+                      add_values: Iterable[str] = (), remove_values: Iterable[str] = ()) -> Record:
+        """Changes part of a record set without resending the rest of it.
+
+        Removals are applied before additions, so one call swaps an address for another - and
+        changes a CNAME, which has to hold exactly one value throughout. Values are compared as DNS
+        compares them rather than as typed, so ``Host.Example.COM.`` removes ``host.example.com``.
+
+        :param ttl: seconds, or :data:`ZONE_TTL` - which a record, unlike a zone, can be put back
+            to. ``None`` leaves it alone.
+        :param add_values: values to add; one already there is not added twice.
+        :param remove_values: values to remove. **Each has to be there**: a typo that removed
+            nothing and said "done" would leave the address somebody meant to take out still being
+            served, so the server refuses it with HTTP 400.
+        :raises ValueError: if nothing is given to change, or the TTL is out of range.
+
+        The set has to exist - :meth:`put_record` creates one - and is refused with HTTP 404
+        otherwise. A change that would leave it empty is refused too: :meth:`delete_record` is how a
+        set is removed.
+        """
+        added, removed = list(add_values), list(remove_values)
+        if ttl is None and not added and not removed:
+            raise ValueError("nothing to change; give ttl, add_values, remove_values or a combination")
+        if ttl is not None and not 0 <= ttl <= MAX_TTL:
+            raise ValueError(f"ttl must be between 0 (the zone's) and {MAX_TTL} seconds")
+        payload: dict[str, Any] = {"zone": zone, "name": name, "type": type,
+                                   "addValues": added, "removeValues": removed}
+        if ttl is not None:
+            payload["ttl"] = ttl
+        return Record.from_json(self._call("update-record", payload))
 
     def list_records(self, zone: str, name: str = "", type: str = "", page_size: int = 10,
                      page_index: int = 0) -> ListRecordsResult:

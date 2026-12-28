@@ -33,6 +33,8 @@ __all__ = [
     "PermissionVocabulary",
     "User",
     "UserGroup",
+    "CopyUserResult",
+    "CopyUserGroupResult",
     "Account",
     "Namespace",
     "LoginResult",
@@ -248,6 +250,43 @@ class UserGroup:
                          _text(document, "region"), _text(document, "description"),
                          _strings(document, "userIds"), _text(document, "created"),
                          _text(document, "modified"))
+
+
+@dataclass
+class CopyUserResult:
+    """The user a copy made, and how much of the original's standing came with them.
+
+    ``grants`` is the grants copied to the new user and ``groups`` the user groups they were added
+    to - the two things that make a user stand where another stands.
+    """
+
+    user: User = field(default_factory=User)
+    copied_from: str = ""
+    grants: int = 0
+    groups: int = 0
+
+    @staticmethod
+    def from_json(document: Any) -> "CopyUserResult":
+        return CopyUserResult(User.from_json(document.get("user") if isinstance(document, dict) else None),
+                              _text(document, "copiedFrom"), _number(document, "grants"),
+                              _number(document, "groups"))
+
+
+@dataclass
+class CopyUserGroupResult:
+    """The user group a copy made, members included, and how much of the original came with it."""
+
+    user_group: UserGroup = field(default_factory=UserGroup)
+    copied_from: str = ""
+    members: int = 0
+    grants: int = 0
+
+    @staticmethod
+    def from_json(document: Any) -> "CopyUserGroupResult":
+        return CopyUserGroupResult(
+            UserGroup.from_json(document.get("userGroup") if isinstance(document, dict) else None),
+            _text(document, "copiedFrom"), _number(document, "members"),
+            _number(document, "grants"))
 
 
 @dataclass

@@ -28,6 +28,7 @@ from typing import Any, Iterable, Mapping
 from ..dto.ekm import (Certificate, CreateKeyResult, DeleteCertificateResult, DeleteKeyResult, Key,
                        KeyDescriptionResult, ListCertificatesResult, ListKeysResult, RevokeKeyResult)
 from ..exceptions import EuclidServiceError
+from ..match import PREFIX, with_match
 from .base import ModuleClient
 
 __all__ = ["EuclidEkm", "TARGET", "AES", "DEFAULT_KEY_LENGTH", "DEFAULT_PENDING_WINDOW_DAYS"]
@@ -80,11 +81,17 @@ class EuclidEkm(ModuleClient):
             "algorithm": algorithm, "length": length, "description": description}))
 
     def list_keys(self, prefix: str = "", page_size: int = 10, page_index: int = 0,
-                  sort_column: str = "name", sort_direction: str = "asc") -> ListKeysResult:
-        """One page of keys, and how many exist in total. Never their material."""
-        return ListKeysResult.from_json(self._call("list-keys", {
+                  sort_column: str = "name", sort_direction: str = "asc",
+                  match_type: str = PREFIX) -> ListKeysResult:
+        """One page of keys, and how many exist in total. Never their material.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
+        """
+        return ListKeysResult.from_json(self._call("list-keys", with_match({
             "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
-            "sortColumn": sort_column, "sortDirection": sort_direction}))
+            "sortColumn": sort_column, "sortDirection": sort_direction}, match_type)))
 
     def get_key(self, name_or_ern: str) -> Key:
         """One key, by name or by ERN. Its description, never its material.
@@ -249,11 +256,17 @@ class EuclidEkm(ModuleClient):
 
     def list_certificates(self, prefix: str = "", page_size: int = 10, page_index: int = 0,
                           sort_column: str = "name",
-                          sort_direction: str = "asc") -> ListCertificatesResult:
-        """One page of certificates, and how many exist in total."""
-        return ListCertificatesResult.from_json(self._call("list-certificates", {
+                          sort_direction: str = "asc",
+                          match_type: str = PREFIX) -> ListCertificatesResult:
+        """One page of certificates, and how many exist in total.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
+        """
+        return ListCertificatesResult.from_json(self._call("list-certificates", with_match({
             "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
-            "sortColumn": sort_column, "sortDirection": sort_direction}))
+            "sortColumn": sort_column, "sortDirection": sort_direction}, match_type)))
 
     def delete_certificate(self, name: str) -> DeleteCertificateResult:
         """Deletes a certificate, outright and with no grace period.

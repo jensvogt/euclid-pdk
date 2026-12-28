@@ -18,6 +18,7 @@ from euclid.modules.eqs import (EVERY_NAMESPACE, INSTALLATION_MAX_MESSAGE_LENGTH
 from euclid.modules import eqs as eqs_module
 from fake_queues import FakeQueues, queue_ern
 from test_eam import prepared
+from euclid.match import CONTAINS
 
 QUEUE = queue_ern("orders")
 
@@ -539,3 +540,33 @@ def test_a_retry_count_outside_what_the_server_takes(gateway, eqs):
             eqs.set_queue_max_retries(QUEUE, refused)
 
     assert [r for r in gateway.requests if r.action == "set-queue-max-retries"] == []
+
+
+# -- searching and counting ----------------------------------------------------------------------
+
+
+def test_messages_are_searched_by_body(gateway, eqs):
+    gateway.answer("eqs", "list-messages", {"messages": [], "total": 2})
+
+    found = eqs.list_messages("ern:q", body="order 17", match_type=CONTAINS)
+
+    sent = gateway.last().json()
+    # Sent as "prefix", the search text's name in every other list request.
+    assert (sent["prefix"], sent["matchType"]) == ("order 17", "contains")
+    assert found.total == 2
+
+
+def test_listing_messages_without_a_search_sends_none(gateway, eqs):
+    gateway.answer("eqs", "list-messages", {"messages": [], "total": 0})
+
+    eqs.list_messages("ern:q")
+
+    assert "prefix" not in gateway.last().json()
+
+
+def test_counting_queues_is_a_one_row_listing(gateway, eqs):
+    gateway.answer("eqs", "list-queues", {"queues": [], "total": 9})
+
+    assert eqs.count_queues("orders", include_internal=True) == 9
+    assert gateway.last().json() == {"prefix": "orders", "pageSize": 1, "pageIndex": 0, "sortColumn": "name",
+                                     "sortDirection": "asc", "includeInternal": True}

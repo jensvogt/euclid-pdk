@@ -20,6 +20,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..dto.ess import DeleteSecretResult, ListSecretsResult, Secret, SecretValue
+from ..match import PREFIX, with_match
 from .base import ModuleClient
 
 __all__ = ["EuclidEss", "TARGET"]
@@ -56,11 +57,17 @@ class EuclidEss(ModuleClient):
         return SecretValue.from_json(self._call("get-secret", {"name": name}))
 
     def list_secrets(self, prefix: str = "", page_size: int = 10, page_index: int = 0,
-                     sort_column: str = "name", sort_direction: str = "asc") -> ListSecretsResult:
-        """One page of secrets, and how many exist in total. Metadata only."""
-        return ListSecretsResult.from_json(self._call("list-secrets", {
+                     sort_column: str = "name", sort_direction: str = "asc",
+                     match_type: str = PREFIX) -> ListSecretsResult:
+        """One page of secrets, and how many exist in total. Metadata only.
+
+        :param match_type: how ``prefix`` is matched - :data:`~euclid.match.PREFIX`,
+            :data:`~euclid.match.ENDS_WITH`, :data:`~euclid.match.CONTAINS` or
+            :data:`~euclid.match.REGEX`. See :mod:`euclid.match`.
+        """
+        return ListSecretsResult.from_json(self._call("list-secrets", with_match({
             "prefix": prefix, "pageSize": page_size, "pageIndex": page_index,
-            "sortColumn": sort_column, "sortDirection": sort_direction}))
+            "sortColumn": sort_column, "sortDirection": sort_direction}, match_type)))
 
     def exists_secret(self, name: str) -> bool:
         """Whether a secret exists.

@@ -1,8 +1,9 @@
 name: publish
 
-# Pushing a v* tag publishes that version to PyPI. The manual trigger builds and publishes whatever
-# main says, which is what the first release after this workflow lands needs: a workflow only runs
-# for a tag if it already existed at that tag's commit.
+# Publishes a version to PyPI. Normally started by release.yml, which dispatches it at the tag it
+# has just made for a merge into main - a tag pushed with the workflow token triggers nothing on its
+# own. Pushing a v* tag by hand still works, and a manual dispatch publishes whatever the chosen ref
+# says.
 on:
   push:
     tags: ["v*"]

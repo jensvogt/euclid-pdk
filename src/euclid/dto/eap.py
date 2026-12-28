@@ -17,7 +17,8 @@ from . import _json
 
 __all__ = ["Application", "Endpoint", "LogLevelResult", "Node", "NodeApplication",
            "ListNodesResult", "NodeStateResult", "RebalanceResult", "Platform",
-           "EgressLimits", "EgressSite", "EgressSitesResult", "EgressSiteRemoved"]
+           "EgressLimits", "EgressSite", "EgressSitesResult", "EgressSiteRemoved",
+           "InfrastructureResult", "InfrastructureChange", "InfrastructureKept", "RestartResult"]
 
 
 @dataclass
@@ -185,21 +186,55 @@ class RestartResult:
 
 
 @dataclass
+class InfrastructureChange:
+    """One existing object a declaration brought into line, and what changed on it."""
+
+    ern: str = ""
+    #: The settings changed, as the server words them - ``visibility 30 -> 60``.
+    changes: list[str] = field(default_factory=list)
+
+    @staticmethod
+    def from_json(document: Any) -> "InfrastructureChange":
+        return InfrastructureChange(_json.text(document, "ern"), _json.strings(document, "changes"))
+
+
+@dataclass
+class InfrastructureKept:
+    """An object a declaration no longer names and that was nevertheless kept, and why."""
+
+    ern: str = ""
+    #: ``no longer declared, but`` what it still holds, or that pruning was off.
+    reason: str = ""
+
+    @staticmethod
+    def from_json(document: Any) -> "InfrastructureKept":
+        return InfrastructureKept(_json.text(document, "ern"), _json.text(document, "reason"))
+
+
+@dataclass
 class InfrastructureResult:
-    """What applying an application's infrastructure declaration came to.
+    """What applying an infrastructure declaration came to, or would - see ``dry_run``.
+
+    One shape for an application's declaration and a platform's: ``application_id`` is set for the
+    first and ``platform`` for the second.
 
     ``declared`` false means the application has no declaration stored - not that applying one
-    failed. Nothing was created, deleted or granted, and the four lists are empty; an application
-    that provisions its resources by hand reads this way every time and is not in error.
+    failed. Nothing was created, deleted or granted, and the lists are empty; an application that
+    provisions its resources by hand reads this way every time and is not in error.
 
-    ``deleted`` is the half worth reading before trusting a declaration: a reconcile is full, so a
-    resource this application created and the declaration no longer names is removed, taking a
-    queue's messages or a bucket's objects with it. It is named here rather than counted so that a
-    removal nobody intended is visible in the answer.
+    ``created`` is what did not exist; ``adopted`` what existed untagged and is now this owner's;
+    ``updated`` what existed and had a setting the declaration names brought into line. A setting
+    the declaration leaves out is left alone.
 
-    ``granted`` and ``revoked`` name roles rather than permissions, and a re-apply that changes
-    nothing still reports every ``access-`` role in both: they are replaced wholesale rather than
-    diffed, so the same role appears as revoked and granted again.
+    ``deleted`` is the half worth reading before trusting a declaration: an object this owner made
+    and the declaration no longer names is removed - but **only when empty**. One that still holds
+    something - a queue's messages, a bucket's objects, a topic's subscriptions - is in ``kept``
+    with the reason, and stays owned so the next apply offers it again. A line removed from a file
+    is not a decision to destroy what is in the queue.
+
+    ``granted`` and ``revoked`` name roles rather than permissions, and are made to match the
+    declaration rather than replaced: what it asks for and already has is left alone, so a re-apply
+    that changes nothing reports nothing, and a grant an operator made by hand survives.
     """
 
     application_id: str = ""
@@ -208,12 +243,29 @@ class InfrastructureResult:
     deleted: list[str] = field(default_factory=list)
     granted: list[str] = field(default_factory=list)
     revoked: list[str] = field(default_factory=list)
+    #: Whether this is a plan - nothing was written - rather than what was done.
+    dry_run: bool = False
+    adopted: list[str] = field(default_factory=list)
+    updated: list[InfrastructureChange] = field(default_factory=list)
+    kept: list[InfrastructureKept] = field(default_factory=list)
+    #: The platform declaration this was, for :meth:`~euclid.modules.eap.EuclidEap.apply_platform`.
+    platform: str = ""
+
+    @property
+    def changed(self) -> bool:
+        """Whether there was - or, for a plan, would be - anything to do."""
+        return bool(self.created or self.adopted or self.updated or self.deleted
+                    or self.granted or self.revoked)
 
     @staticmethod
     def from_json(document: Any) -> "InfrastructureResult":
         return InfrastructureResult(_json.text(document, "applicationId"), _json.flag(document, "declared"),
                                     _json.strings(document, "created"), _json.strings(document, "deleted"),
-                                    _json.strings(document, "granted"), _json.strings(document, "revoked"))
+                                    _json.strings(document, "granted"), _json.strings(document, "revoked"),
+                                    _json.flag(document, "dryRun"), _json.strings(document, "adopted"),
+                                    [InfrastructureChange.from_json(u) for u in _json.documents(document, "updated")],
+                                    [InfrastructureKept.from_json(k) for k in _json.documents(document, "kept")],
+                                    _json.text(document, "platform"))
 
 
 @dataclass

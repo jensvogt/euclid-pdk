@@ -719,3 +719,60 @@ def test_egress_defaults_to_every_site(gateway, eap):
 
 def test_rust_is_one_of_the_runtimes():
     assert RUST == "RUST"
+
+
+# -- declarations: plans, prune, platforms --------------------------------------------------------
+
+PLAN = {"applicationId": "orders", "declared": True, "dryRun": True,
+        "created": ["ern:eqs:queue/orders"], "adopted": ["ern:ens:topic/orders"],
+        "updated": [{"ern": "ern:eqs:queue/orders-dlq", "changes": ["visibility 30 -> 60"]}],
+        "deleted": [], "kept": [{"ern": "ern:esm:bucket/old", "reason": "no longer declared, but holds 3 objects"}],
+        "granted": [], "revoked": []}
+
+
+def test_a_plan_reads_every_kind_of_change(gateway, eap):
+    gateway.answer("eap", "plan-infrastructure", PLAN)
+
+    plan = eap.plan_infrastructure("orders")
+
+    assert gateway.last().json() == {"applicationId": "orders"}
+    assert plan.dry_run and plan.changed
+    assert plan.adopted == ["ern:ens:topic/orders"]
+    assert plan.updated[0].changes == ["visibility 30 -> 60"]
+    # Not deleted: a line removed from a file is not a decision to destroy what is in the bucket.
+    assert plan.kept[0].reason.startswith("no longer declared, but")
+
+
+def test_a_plan_can_be_of_a_declaration_not_yet_stored(gateway, eap):
+    gateway.answer("eap", "plan-infrastructure", PLAN)
+    declaration = {"version": 1, "creates": {"queues": [{"name": "orders"}]}}
+
+    eap.plan_infrastructure("orders", declaration=declaration, prune=False)
+
+    assert gateway.last().json() == {"applicationId": "orders", "prune": False, "declaration": declaration}
+
+
+def test_applying_without_pruning(gateway, eap):
+    gateway.answer("eap", "apply-infrastructure", dict(PLAN, dryRun=False))
+
+    eap.apply_infrastructure("orders", prune=False)
+
+    assert gateway.last().json() == {"applicationId": "orders", "prune": False}
+
+
+@pytest.mark.parametrize("action, method", [("apply-platform", "apply_platform"),
+                                            ("plan-platform", "plan_platform")])
+def test_a_platform_declaration_travels_with_the_request(gateway, eap, action, method):
+    gateway.answer("eap", action, {"platform": "shared", "declared": True, "created": ["ern:esm:bucket/ftp"]})
+    declaration = {"version": 1, "creates": {"buckets": [{"name": "ftp"}]}}
+
+    result = getattr(eap, method)(declaration, name="shared")
+
+    assert gateway.last().json() == {"name": "shared", "declaration": declaration}
+    assert (result.platform, result.created) == ("shared", ["ern:esm:bucket/ftp"])
+
+
+def test_a_reapply_that_changes_nothing_says_so(gateway, eap):
+    gateway.answer("eap", "apply-infrastructure", {"applicationId": "orders", "declared": True})
+
+    assert not eap.apply_infrastructure("orders").changed

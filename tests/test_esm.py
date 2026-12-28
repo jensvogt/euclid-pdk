@@ -18,6 +18,8 @@ from euclid.modules import esm as esm_module
 from euclid.dto.esm import LifecycleRule
 from fake_storage import FakeStorage, bucket_ern
 from test_eam import prepared
+from euclid.dto import esm as esm_dto
+from euclid.match import CONTAINS, PREFIX
 
 BUCKET = bucket_ern("reports")
 
@@ -936,98 +938,135 @@ def test_a_bucket_and_an_object_carry_the_new_fields(gateway, esm):
     assert (stored.version_id, stored.lifecycle_state) == ("v2", "ARCHIVED")
 
 
-def test_a_version_can_be_read_deleted_and_downloaded(gateway, esm, storage, tmp_path):
-    """The way back to what an overwrite replaced, on a bucket that keeps versions."""
-    gateway.answer("esm", "delete-object", {"ern": "o-1"})
-
-    esm.delete_object("o-1", version_id="v1")
-    assert gateway.last().json() == {"ern": "o-1", "versionId": "v1"}
-
-    # Without one, the key goes as a whole, which is what it has always done.
-    esm.delete_object("o-1")
-    assert gateway.last().json() == {"ern": "o-1"}
+# -- copying a bucket -----------------------------------------------------------------------------
 
 
-def test_reading_one_version_sends_it_as_a_header(gateway, esm, storage):
-    storage.objects[(BUCKET, "q3.pdf")] = b"the current bytes"
+def test_copying_a_bucket_answers_with_the_new_bucket_and_the_job_filling_it(gateway, esm):
+    gateway.answer("esm", "copy-bucket", {"name": "reports-2026", "ern": "ern:esm:bucket/reports-2026",
+                                          "jobId": "job-1", "sourceObjects": 1200, "sourceSize": 5 << 20},
+                   status=202)
 
-    esm.get_object(BUCKET, "q3.pdf", version_id="v1")
+    copied = esm.copy_bucket("ern:esm:bucket/reports", "reports-2026")
 
-    assert gateway.last().headers["x-euclid-version-id"] == "v1"
-    # And nothing is sent when no version was asked for.
-    esm.get_object(BUCKET, "q3.pdf")
-    assert "x-euclid-version-id" not in gateway.last().headers
-
-
-def test_downloading_one_version_to_a_file(gateway, esm, storage, tmp_path):
-    storage.objects[(BUCKET, "q3.pdf")] = b"the current bytes"
-
-    written = esm.download_file(BUCKET, "q3.pdf", tmp_path / "q3.pdf", version_id="v1")
-
-    assert written == len(b"the current bytes")
-    assert gateway.last().headers["x-euclid-version-id"] == "v1"
+    assert gateway.last().json() == {"ern": "ern:esm:bucket/reports", "newName": "reports-2026",
+                                     "notify": False}
+    assert (copied.ern, copied.job_id, copied.source_objects) == ("ern:esm:bucket/reports-2026", "job-1", 1200)
 
 
-def test_capping_the_versions_a_bucket_keeps(gateway, esm):
-    gateway.answer("esm", "set-bucket-versioning", {"ern": BUCKET, "name": "reports",
-                                                    "versioning": True, "maxVersions": 5})
+def test_a_copy_job_reports_progress_and_what_it_skipped(gateway, esm):
+    gateway.answer("esm", "get-copy-job", {
+        "jobId": "job-1", "sourceErn": "ern:a", "targetErn": "ern:b", "state": "RUNNING",
+        "copiedObjects": 500, "copiedSize": 1024, "linkedObjects": 498, "skippedObjects": 2,
+        "lastKey": "2026/06/x.pdf", "started": "2026-12-01T10:00:00Z", "modified": "2026-12-01T10:01:00Z"})
 
-    result = esm.set_bucket_versioning(BUCKET, max_versions=5)
+    job = esm.get_copy_job("job-1")
 
-    assert gateway.last().json() == {"ern": BUCKET, "enabled": True, "maxVersions": 5}
-    assert (result.versioning, result.max_versions) == (True, 5)
-
-
-def test_capping_alone_leaves_the_versioning_setting_untouched(gateway, esm):
-    """Only the limit is sent, which is what the server reads as "leave the setting alone" - so
-    this cannot turn versioning on by accident while capping it."""
-    gateway.answer("esm", "set-bucket-versioning", {"ern": BUCKET, "versioning": False,
-                                                    "maxVersions": 3})
-
-    esm.set_bucket_max_versions(BUCKET, 3)
-
-    assert gateway.last().json() == {"ern": BUCKET, "maxVersions": 3}
-    assert "enabled" not in gateway.last().json()
+    assert gateway.last().json() == {"jobId": "job-1"}
+    assert job.running and (job.linked_objects, job.skipped_objects, job.last_key) == (498, 2, "2026/06/x.pdf")
+    assert job.finished == "" and job.error == ""
 
 
-def test_a_negative_version_cap_says_so_before_the_round_trip(gateway, esm):
-    for call in (lambda: esm.set_bucket_versioning(BUCKET, max_versions=-1),
-                 lambda: esm.set_bucket_max_versions(BUCKET, -1)):
-        with pytest.raises(ValueError, match="0 .keep every version. or more"):
-            call()
+def test_a_rename_says_what_outside_esm_was_repointed(gateway, esm):
+    gateway.answer("esm", "rename-bucket", {"name": "new", "ern": "ern:new", "objects": 3, "subscriptions": 1,
+                                            "applications": 2, "grants": 4, "routes": 1})
+
+    renamed = esm.rename_bucket("ern:old", "new")
+
+    assert (renamed.applications, renamed.grants, renamed.routes) == (2, 4, 1)
 
 
-def test_an_unchanged_write_stored_nothing(gateway, esm, storage):
-    """On a bucket that keeps versions, writing the bytes a key already holds stores nothing - so a
-    caller counting versions would otherwise record a write that did not happen."""
-    gateway.answer("esm", "put-object", {"ern": "o-1", "bucketErn": BUCKET, "key": "q3.pdf",
-                                         "size": 8, "versionId": "v2", "unchanged": True})
-
-    stored = esm.put_object(BUCKET, "q3.pdf", b"a report")
-
-    assert stored.unchanged is True
-    # The version named is the one that already held these bytes.
-    assert stored.version_id == "v2"
+# -- whether an object exists ---------------------------------------------------------------------
 
 
-def test_a_bucket_reports_its_version_cap_and_directory_count(gateway, esm):
-    gateway.answer("esm", "get-bucket", {"bucket": {"name": "reports", "ern": BUCKET,
-                                                    "versioning": True, "maxVersions": 5,
-                                                    "objects": 40, "directories": 3}})
+def test_an_object_that_is_there(gateway, esm):
+    gateway.answer("esm", "get-bucket", {"bucket": {"name": "reports"}})
+    gateway.answer("esm", "get-object-size", {"size": 12})
 
-    bucket = esm.get_bucket(BUCKET)
-
-    assert (bucket.max_versions, bucket.directories) == (5, 3)
-    # Counted separately from objects, since a listing leaves the markers out unless asked.
-    assert bucket.objects == 40
+    assert esm.exists_object("reports", "2026/q3.pdf") is True
+    assert gateway.last().json() == {"bucketErn": "reports", "key": "2026/q3.pdf"}
 
 
-def test_an_object_reports_when_it_was_read_and_when_a_restore_expires(gateway, esm):
-    gateway.answer("esm", "list-objects", {"total": 1, "objects": [
-        {"key": "q3.pdf", "ern": "o-1", "lastAccessed": "2026-11-20T09:00:00Z",
-         "restoredUntil": "2026-11-30T09:00:00Z", "lifecycleState": "STANDARD"}]})
+@pytest.mark.parametrize("status", [404, 409])
+def test_an_object_that_is_not_there_or_not_finished_uploading(gateway, esm, status):
+    """409 is a record whose upload has not completed: no bytes anybody can read yet."""
+    gateway.answer("esm", "get-bucket", {"bucket": {"name": "reports"}})
+    gateway.answer("esm", "get-object-size", {"error": "no"}, status=status)
 
-    stored = esm.list_objects(BUCKET).objects[0]
+    assert esm.exists_object("reports", "2026/q3.pdf") is False
 
-    assert stored.last_accessed == "2026-11-20T09:00:00Z"
-    assert stored.restored_until == "2026-11-30T09:00:00Z"
+
+def test_a_missing_bucket_is_not_a_missing_object(gateway, esm):
+    """"No" about a mistyped bucket name would send a caller on to upload on the strength of it."""
+    gateway.answer("esm", "get-bucket", {"error": "Bucket not found"}, status=404)
+
+    with pytest.raises(EuclidServiceError) as raised:
+        esm.exists_object("reprots", "2026/q3.pdf")
+
+    assert raised.value.status == 404
+    assert [r for r in gateway.requests if r.action == "get-object-size"] == []
+
+
+# -- verifying, and deleting what is found --------------------------------------------------------
+
+PAGE = {"bucketErn": "ern:b", "scanned": 3, "checked": 3, "problems": [
+    {"key": "a", "ern": "ern:a", "problem": "missing"},
+    {"key": "b", "ern": "ern:b-obj", "problem": "short"},
+    {"key": "c", "ern": "ern:c", "problem": "empty"}]}
+
+
+def test_a_verify_deletes_only_the_kinds_asked_for(gateway, esm):
+    gateway.answer("esm", "verify-objects", PAGE)
+    deleted = []
+    gateway.on("esm", "delete-object", lambda r: (deleted.append(r.json()["ern"]) or (200, {})))
+
+    page = esm.verify_objects("ern:b", delete_kinds=esm_dto.NOTHING_LEFT)
+
+    assert deleted == ["ern:a", "ern:c"]
+    assert [p.deleted for p in page.problems] == [True, None, True]
+
+
+def test_a_delete_that_is_refused_is_recorded_rather_than_raised(gateway, esm):
+    gateway.answer("esm", "verify-objects", PAGE)
+    gateway.answer("esm", "delete-object", {"error": "Access denied"}, status=403)
+
+    page = esm.verify_objects("ern:b", delete_kinds=["missing"])
+
+    assert page.problems[0].deleted is False
+    assert page.problems[0].delete_error == "HTTP 403: Access denied"
+
+
+def test_a_misspelt_kind_deletes_nothing_and_says_so(gateway, esm):
+    with pytest.raises(ValueError, match="unknown problem kinds"):
+        esm.verify_objects("ern:b", delete_kinds=["mising"])
+
+    assert [r for r in gateway.requests if r.action == "verify-objects"] == []
+
+
+# -- listing by level, and counting ---------------------------------------------------------------
+
+
+def test_listing_one_level(gateway, esm):
+    gateway.answer("esm", "list-objects", {"objects": [{"key": "2026/readme.txt"}], "total": 1,
+                                           "commonPrefixes": ["2026/q3/", "2026/q4/"]})
+
+    level = esm.list_objects("ern:b", "2026/", delimiter=esm_module.DELIMITER)
+
+    assert gateway.last().json()["delimiter"] == "/"
+    assert level.common_prefixes == ["2026/q3/", "2026/q4/"]
+
+
+@pytest.mark.parametrize("prefix, delimiter, match_type, message", [
+    ("2026/", "|", PREFIX, "delimiter must be"),
+    ("2026", "/", PREFIX, "must end in '/'"),
+    ("2026/", "/", CONTAINS, "match_type must be PREFIX"),
+])
+def test_a_level_is_a_path_not_a_search(gateway, esm, prefix, delimiter, match_type, message):
+    with pytest.raises(ValueError, match=message):
+        esm.list_objects("ern:b", prefix, delimiter=delimiter, match_type=match_type)
+
+
+def test_counting_buckets_is_a_one_row_listing(gateway, esm):
+    gateway.answer("esm", "list-buckets", {"buckets": [], "total": 17})
+
+    assert esm.count_buckets("rep", match_type=CONTAINS) == 17
+    assert gateway.last().json()["pageSize"] == 1

@@ -1,8 +1,8 @@
 name: python
 
+# Pull requests only: a push to main is a merge, and release.yml runs the same tests before it
+# releases what was merged.
 on:
-  push:
-    branches: [main]
   pull_request:
 
 jobs:
